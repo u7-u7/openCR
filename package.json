@@ -1,0 +1,32 @@
+{
+  "name": "opencr",
+  "version": "0.1.0",
+  "description": "只读 GitHub 代码审查 CLI 与本机 Web 界面",
+  "license": "MIT",
+  "author": "u7-u7",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/u7-u7/openCR.git"
+  },
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "bin": {
+    "opencr": "dist/cli.js"
+  },
+  "files": ["dist/*.js"],
+  "scripts": {
+    "check": "tsc --noEmit && node --check web/public/app.js",
+    "build": "npm run check && tsc -p tsconfig.build.json",
+    "test": "node --test test/*.test.ts web/test/*.test.ts",
+    "review": "node src/cli.ts",
+    "web": "node web/server.ts",
+    "start": "npm run web"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.5",
+    "typescript": "5.9"
+  }
+}
