@@ -40,6 +40,8 @@ function anchors(file: Change) {
   for (const line of lines) {
     const m = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line)
     if (m) {
+      check(Number.isSafeInteger(+m[1] + Number(m[2] ?? 1)) && Number.isSafeInteger(+m[3] + Number(m[4] ?? 1)) &&
+        +m[1] >= old && +m[3] >= next, '分块行号无效或重叠')
       check(!left && !right, '分块长度不匹配')
       old = +m[1]
       left = Number(m[2] ?? 1)
@@ -121,14 +123,21 @@ export function report(task: Task, result: Result, mode: 'automatic' | 'bridge' 
   return { status, taskId, mode, model, source: task.source, focus: task.focus, stats: task.stats, reviewed: [...reviewed], warnings, findings }
 }
 
-export function render(r: ReturnType<typeof report>) {
+export function render(r: ReturnType<typeof report>, files: Change[]) {
   const { source: s, stats } = r
+  const paths = new Map(files.map(f => [f.filename, f.previous_filename ?? f.filename]))
+  function link(f: Finding) {
+    const old = f.side === 'old'
+    const path = old ? paths.get(f.file)! : f.file
+    const encoded = path.split('/').map(encodeURIComponent).join('/')
+    return `https://github.com/${s.repo}/blob/${old ? s.mergeBase : s.head}/${encoded}#L${f.line}`
+  }
   const title = { incomplete: '审查不完整', findings: '发现问题', no_findings: '未发现问题' }[r.status]
   return [
     `openCR · ${title} · ${r.mode === 'bridge' ? '会话桥接' : r.mode === 'codex' ? 'Codex CLI' : r.mode === 'claude' ? 'Claude Code' : '自动调用 ' + r.model}`,
     `${s.repo}${s.pr ? ' #' + s.pr : ''} ${s.base}...${s.head}`,
     `共同祖先 ${s.mergeBase} · ${s.commits} 提交 · 已审 ${r.reviewed.length}/${stats.files} 文件 · +${stats.additions} -${stats.deletions} · ${r.findings.length} 条问题`,
     ...r.warnings.map(w => '⚠ ' + w),
-    ...r.findings.map(f => `\n[${f.severity}] ${f.file}:${f.line} (${f.side})\n原因  ${f.reason}\n影响  ${f.impact}\n建议  ${f.suggestion}`)
+    ...r.findings.map(f => `\n[${f.severity}] ${f.file}:${f.line} (${f.side})\n${link(f)}\n原因  ${f.reason}\n影响  ${f.impact}\n建议  ${f.suggestion}`)
   ].join('\n').replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, '')
 }

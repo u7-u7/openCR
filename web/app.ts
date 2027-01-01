@@ -16,11 +16,13 @@ import {
 import {
   createCliRunner,
   detectCapabilities,
+  MAX_MODEL_ID_LENGTH,
   ReviewExecutionError,
   type ReviewMode,
   type ReviewRunParams,
   type ReviewRunResult,
-  type ServerCapabilities
+  type ServerCapabilities,
+  validateModelId
 } from './review.ts'
 
 const WEB_DIR = resolve(fileURLToPath(new URL('.', import.meta.url)))
@@ -265,6 +267,7 @@ export function createOpenCRWebServer(options: AppOptions = {}) {
           ...capabilities,
           limits: {
             maxFocusLength: 500,
+            maxModelIdLength: MAX_MODEL_ID_LENGTH,
             defaultFocus: '功能正确性、可靠性与数据完整性',
             defaultBudget: 120_000,
             maxBudget: 1_000_000,
@@ -305,7 +308,7 @@ export function createOpenCRWebServer(options: AppOptions = {}) {
 
       if (method === 'POST' && url.pathname === '/api/review') {
         const body = await readJsonBody(req, maxBodyBytes)
-        const allowedKeys = new Set(['repo', 'base', 'head', 'mode', 'focus', 'budget'])
+        const allowedKeys = new Set(['repo', 'base', 'head', 'mode', 'model', 'focus', 'budget'])
         for (const key of Object.keys(body)) {
           if (!allowedKeys.has(key)) {
             throw new UserInputError(`不允许提交未声明的参数：${key}`)
@@ -322,6 +325,7 @@ export function createOpenCRWebServer(options: AppOptions = {}) {
           throw new UserInputError('审查模式仅支持 codex 或 auto')
         }
         const mode: ReviewMode = rawMode
+        const model = validateModelId(body.model, mode)
 
         let focus: string | undefined
         if (body.focus !== undefined && body.focus !== '') {
@@ -390,7 +394,8 @@ export function createOpenCRWebServer(options: AppOptions = {}) {
             baseSha: preflight.baseSha,
             headSha: preflight.headSha,
             focus,
-            budget
+            budget,
+            model
           })
 
           sendJson(res, 200, {

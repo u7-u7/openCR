@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { request as httpRequest } from 'node:http'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createOpenCRWebServer, assertLoopbackHost } from '../app.ts'
@@ -12,7 +12,14 @@ import {
   preflightCompare,
   validateBranchRef
 } from '../github.ts'
-import { buildChildEnv, buildCliArgs, createCliRunner, detectCapabilities } from '../review.ts'
+import { reviewModel } from '../../src/codex.ts'
+import {
+  buildChildEnv,
+  buildCliArgs,
+  createCliRunner,
+  detectCapabilities,
+  validateModelId
+} from '../review.ts'
 
 const SHA_BASE = '91f022f6712dfe6b53e3e31020a3f10f8fa27ea3'
 const SHA_HEAD = '07ba5aeeb3d38194d75d3a06f9a9ab8f7ef2b929'
@@ -161,6 +168,9 @@ test('child CLI runner handles exit 0, exit 2 incomplete, exit 1 sanitization, t
       `
 const args = process.argv.slice(2);
 const mode = args[0];
+// Same precedence as the real CLI: --model, then the mode's env default, then the built-in codex default.
+const model = args.includes('--model') ? args[args.indexOf('--model') + 1]
+  : (mode === 'codex' ? process.env.OPENCR_CODEX_MODEL ?? ${JSON.stringify(reviewModel)} : process.env.OPENCR_MODEL);
 const base = args[args.indexOf('--base') + 1];
 const head = args[args.indexOf('--head') + 1];
 if (args.includes('--focus') && args[args.indexOf('--focus') + 1] === 'sleep') {
@@ -176,7 +186,7 @@ if (args.includes('--focus') && args[args.indexOf('--focus') + 1] === 'sleep') {
     status: 'incomplete',
     taskId: 't2',
     mode,
-    model: 'test-model',
+    model,
     source: { repo: 'u7-u7/next-chapter', base, head, mergeBase: base, commits: 1 },
     focus: 'incomplete',
     stats: { files: 2, additions: 10, deletions: 2, included: 1, patchBytes: 500 },
@@ -198,7 +208,7 @@ if (args.includes('--focus') && args[args.indexOf('--focus') + 1] === 'sleep') {
     status: 'no_findings',
     taskId: 't0',
     mode,
-    model: 'test-model',
+    model,
     source: { repo: 'u7-u7/next-chapter', base, head, mergeBase: base, commits: 1 },
     focus: '默认',
     stats: { files: 1, additions: 3, deletions: 0, included: 1, patchBytes: 120 },
@@ -226,7 +236,9 @@ if (args.includes('--focus') && args[args.indexOf('--focus') + 1] === 'sleep') {
       [fakeCli, 'codex', '--repo', 'u7-u7/next-chapter', '--base', SHA_BASE, '--head', SHA_HEAD, '--format', 'json']
     )
 
-    const runner = createCliRunner({ repoRoot: dir, cliPath: fakeCli, env, timeoutMs: 500 })
+    // Generous timeout for normal runs (a loaded machine can take over 500 ms just to start node); only the sleep case needs a short one.
+    const runner = createCliRunner({ repoRoot: dir, cliPath: fakeCli, env, timeoutMs: 20_000 })
+    const quickRunner = createCliRunner({ repoRoot: dir, cliPath: fakeCli, env, timeoutMs: 500 })
 
     const okRes = await runner.runReview({
       mode: 'codex',
@@ -260,7 +272,7 @@ if (args.includes('--focus') && args[args.indexOf('--focus') + 1] === 'sleep') {
     )
 
     await assert.rejects(
-      runner.runReview({ mode: 'auto', repo: 'u7-u7/next-chapter', baseSha: SHA_BASE, headSha: SHA_HEAD, focus: 'sleep' }),
+      quickRunner.runReview({ mode: 'auto', repo: 'u7-u7/next-chapter', baseSha: SHA_BASE, headSha: SHA_HEAD, focus: 'sleep' }),
       /超时/
     )
   } finally {
@@ -470,5 +482,262 @@ test('detectCapabilities prefers codex when ready and falls back to auto otherwi
     assert.equal(autoOnly.modes.auto.available, true)
   } finally {
     rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+
+test('model ids are validated per mode, never accept keys, and default models follow server env', () => {
+  assert.equal(validateModelId(undefined, 'codex'), undefined)
+  assert.equal(validateModelId('  ', 'auto'), undefined)
+  assert.equal(validateModelId(' gpt-6.3-astra ', 'codex'), 'gpt-6.3-astra')
+  assert.equal(validateModelId('vendor/model-name:v1.2', 'auto'), 'vendor/model-name:v1.2')
+  assert.equal(validateModelId('skywork-large', 'auto'), 'skywork-large')
+
+  assert.throws(() => validateModelId('vendor/model', 'codex'))
+  for (const bad of [
+    'x'.repeat(129),
+    '-flag',
+    'a b',
+    'a..b',
+    'vendor//model',
+    'name;rm -rf',
+    '--model',
+    'sk-1234567890abcdefghij',
+    'ghp_1234567890abcdefghij',
+    'Bearer abcdef1234567890',
+    'A'.repeat(48)
+  ]) {
+    assert.throws(() => validateModelId(bad, 'auto'), bad)
+  }
+  assert.throws(() => validateModelId(42, 'auto'))
+
+  const args = buildCliArgs('cli.ts', {
+    mode: 'auto',
+    repo: 'u7-u7/next-chapter',
+    baseSha: SHA_BASE,
+    headSha: SHA_HEAD,
+    model: 'vendor/model:v1'
+  })
+  assert.equal(args[args.indexOf('--model') + 1], 'vendor/model:v1')
+  assert.throws(() =>
+    buildCliArgs('cli.ts', { mode: 'codex', repo: 'a/b', baseSha: SHA_BASE, headSha: SHA_HEAD, model: 'a/b' })
+  )
+
+  assert.equal(buildChildEnv('codex', { PATH: '/bin', OPENCR_CODEX_MODEL: 'my-codex', OPENCR_MODEL: 'api-m' }).OPENCR_CODEX_MODEL, 'my-codex')
+  assert.equal(buildChildEnv('auto', { PATH: '/bin', OPENCR_CODEX_MODEL: 'my-codex' }).OPENCR_CODEX_MODEL, undefined)
+
+  const dir = mkdtempSync(join(tmpdir(), 'opencr-model-cap-'))
+  try {
+    const cli = join(dir, 'cli.ts')
+    writeFileSync(cli, "const cmds = ['codex', 'auto'];", 'utf8')
+    const base = { repoRoot: dir, cliPath: cli, probeCodexBinary: () => true }
+    const withDefaults = detectCapabilities({ ...base, env: { OPENCR_BASE_URL: 'http://127.0.0.1:1/v1', OPENCR_MODEL: 'api-default' } })
+    assert.equal(withDefaults.modes.codex.defaultModel, reviewModel)
+    assert.equal(withDefaults.modes.auto.defaultModel, 'api-default')
+
+    const custom = detectCapabilities({ ...base, env: { OPENCR_CODEX_MODEL: 'my-codex' } })
+    assert.equal(custom.modes.codex.defaultModel, 'my-codex')
+    assert.equal(custom.modes.auto.defaultModel, null)
+
+    const secretLike = detectCapabilities({ ...base, env: { OPENCR_MODEL: 'sk-1234567890abcdefghij', OPENCR_BASE_URL: 'http://127.0.0.1:1/v1' } })
+    assert.equal(secretLike.modes.auto.defaultModel, null)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('misconfigured default models are blocked: display, execution and report always name the same valid model', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opencr-model-env-'))
+  try {
+    const cli = join(dir, 'cli.ts')
+    const started = join(dir, 'started')
+    const override = join(dir, 'reported-model')
+    writeFileSync(
+      cli,
+      `import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+writeFileSync(${JSON.stringify(started)}, 'yes')
+const args = process.argv.slice(2)
+const mode = args[0]
+const flag = args.includes('--model') ? args[args.indexOf('--model') + 1] : undefined
+const fromEnv = mode === 'codex' ? process.env.OPENCR_CODEX_MODEL : process.env.OPENCR_MODEL
+const reported = existsSync(${JSON.stringify(override)}) ? readFileSync(${JSON.stringify(override)}, 'utf8') : flag ?? fromEnv ?? ${JSON.stringify(reviewModel)}
+console.log(JSON.stringify({
+  status: 'no_findings', taskId: 't', mode, model: reported,
+  source: { repo: 'a/b', base: ${JSON.stringify(SHA_BASE)}, head: ${JSON.stringify(SHA_HEAD)}, mergeBase: ${JSON.stringify(SHA_BASE)}, commits: 1 },
+  focus: 'f', stats: { files: 1, additions: 1, deletions: 0, included: 1, patchBytes: 5 }, reviewed: ['a.ts'], warnings: [], findings: []
+}))
+`,
+      'utf8'
+    )
+    const api = 'http://127.0.0.1:1234/v1'
+    const bad = [
+      'sk-1234567890abcdefghij', // key-shaped
+      'x'.repeat(129), // too long
+      'bad model', // whitespace
+      'a//b', // API mode shape rejected
+      'é-model' // non-ASCII
+    ]
+    const base = { repoRoot: dir, cliPath: cli, probeCodexBinary: () => true }
+    for (const value of bad) {
+      const auto = detectCapabilities({ ...base, env: { OPENCR_BASE_URL: api, OPENCR_MODEL: value } })
+      assert.equal(auto.modes.auto.available, false, value)
+      assert.equal(auto.modes.auto.defaultModel, null, value)
+      assert.ok(!JSON.stringify(auto).includes(value), 'never echoes the configured value: ' + value)
+      assert.match(auto.modes.auto.detail, /不是有效的模型名/)
+      assert.equal(auto.defaultMode, 'codex')
+
+      const codexValue = value === 'a//b' ? 'a/b' : value
+      const codex = detectCapabilities({ ...base, env: { OPENCR_CODEX_MODEL: codexValue, OPENCR_BASE_URL: api, OPENCR_MODEL: 'good-model' } })
+      assert.equal(codex.modes.codex.available, false, codexValue)
+      assert.equal(codex.modes.codex.defaultModel, null)
+      assert.ok(!JSON.stringify(codex).includes(codexValue))
+      assert.equal(codex.defaultMode, 'auto', 'falls back to a correctly configured mode')
+      assert.equal(buildChildEnv('codex', { PATH: '/bin', OPENCR_CODEX_MODEL: codexValue }).OPENCR_CODEX_MODEL, undefined)
+      assert.equal(buildChildEnv('auto', { PATH: '/bin', OPENCR_MODEL: value }).OPENCR_MODEL, undefined)
+    }
+    // Valid values are shown and passed exactly as they will run: trimmed, never truncated.
+    const long = 'vendor/model-'.repeat(10).slice(0, 128)
+    assert.equal(detectCapabilities({ ...base, env: { OPENCR_BASE_URL: api, OPENCR_MODEL: '  ' + long + ' ' } }).modes.auto.defaultModel, long)
+    assert.equal(buildChildEnv('auto', { PATH: '/bin', OPENCR_MODEL: ' local-model ' }).OPENCR_MODEL, 'local-model')
+
+    const params = { repo: 'a/b', baseSha: SHA_BASE, headSha: SHA_HEAD } as const
+    const runner = (env: NodeJS.ProcessEnv) => createCliRunner({ repoRoot: dir, cliPath: cli, env: { PATH: process.env.PATH, ...env }, timeoutMs: 5000 })
+
+    // A bad default with no explicit model never starts the CLI.
+    await assert.rejects(
+      runner({ OPENCR_MODEL: 'sk-1234567890abcdefghij', OPENCR_BASE_URL: api }).runReview({ ...params, mode: 'auto' }),
+      (e: unknown) => e instanceof Error && (e as { statusCode?: number }).statusCode === 400 && !e.message.includes('sk-')
+    )
+    assert.equal(existsSync(started), false)
+
+    // An explicit valid model wins and the bad default never reaches the child; the report carries that same model.
+    const explicit = await runner({ OPENCR_MODEL: 'bad model', OPENCR_BASE_URL: api }).runReview({ ...params, mode: 'auto', model: 'vendor/ok:1' })
+    assert.equal(explicit.report.model, 'vendor/ok:1')
+
+    // Defaults report themselves untruncated, including the codex built-in.
+    assert.equal((await runner({ OPENCR_MODEL: ' ' + long + ' ', OPENCR_BASE_URL: api }).runReview({ ...params, mode: 'auto' })).report.model, long)
+    assert.equal((await runner({}).runReview({ ...params, mode: 'codex' })).report.model, reviewModel)
+    assert.equal((await runner({ OPENCR_CODEX_MODEL: 'my-codex' }).runReview({ ...params, mode: 'codex' })).report.model, 'my-codex')
+
+    // A report naming anything else (different model, key-shaped, overlong, malformed) is rejected, never shown.
+    for (const reported of ['other-model', 'sk-1234567890abcdefghij', 'x'.repeat(129), 'bad model', '']) {
+      writeFileSync(override, reported)
+      await assert.rejects(
+        runner({ OPENCR_MODEL: 'local-model', OPENCR_BASE_URL: api }).runReview({ ...params, mode: 'auto' }),
+        (e: unknown) => e instanceof Error && !e.message.includes(reported || '\0'),
+        reported
+      )
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('review API refuses to start a mode whose default model is misconfigured', async () => {
+  let calls = 0
+  const { baseUrl, close } = await startTestServer({
+    env: { OPENCR_BASE_URL: 'http://127.0.0.1:1234/v1', OPENCR_MODEL: 'sk-1234567890abcdefghij' },
+    probeCodexBinary: () => false,
+    fetchFn: async () => Response.json({ sha: SHA_BASE }),
+    runReview: async () => {
+      calls += 1
+      throw new Error('must not run')
+    }
+  })
+  try {
+    const cfg = await (await fetch(baseUrl + '/api/config')).json()
+    assert.equal(cfg.modes.auto.available, false)
+    assert.equal(cfg.modes.auto.defaultModel, null)
+    assert.ok(!JSON.stringify(cfg).includes('sk-1234567890'))
+    const res = await fetch(baseUrl + '/api/review', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+      body: JSON.stringify({ repo: 'u7-u7/next-chapter', base: 'main', head: 'dev', mode: 'auto' })
+    })
+    assert.equal(res.status, 400)
+    assert.ok(!JSON.stringify(await res.json()).includes('sk-1234567890'))
+    assert.equal(calls, 0)
+  } finally {
+    await close()
+  }
+})
+
+test('review API forwards the validated model id only and rejects keys or malformed values', async () => {
+  const seenModels: Array<string | undefined> = []
+  const mockFetch: typeof fetch = async input => {
+    const url = String(input)
+    if (url.endsWith('/commits/' + encodeURIComponent('opencr/demo-base-91f022f'))) return Response.json({ sha: SHA_BASE })
+    if (url.endsWith('/commits/' + encodeURIComponent('opencr/demo-head-07ba5ae'))) return Response.json({ sha: SHA_HEAD })
+    if (url.endsWith(`/compare/${SHA_BASE}...${SHA_HEAD}`)) {
+      return Response.json({
+        base_commit: { sha: SHA_BASE },
+        merge_base_commit: { sha: SHA_BASE },
+        total_commits: 1,
+        files: [{ filename: 'a.ts' }]
+      })
+    }
+    throw new Error('unexpected url: ' + url)
+  }
+
+  const { baseUrl, close } = await startTestServer({
+    env: { OPENCR_BASE_URL: 'http://127.0.0.1:1234/v1', OPENCR_MODEL: 'local-model' },
+    probeCodexBinary: () => false,
+    fetchFn: mockFetch,
+    runReview: async params => {
+      seenModels.push(params.model)
+      return {
+        exitCode: 0,
+        report: {
+          status: 'no_findings',
+          taskId: 't',
+          mode: 'automatic',
+          model: params.model ?? 'local-model',
+          source: { repo: params.repo, base: params.baseSha, head: params.headSha, mergeBase: params.baseSha, commits: 1 },
+          focus: '默认',
+          stats: { files: 1, additions: 1, deletions: 0, included: 1, patchBytes: 10 },
+          reviewed: ['a.ts'],
+          warnings: [],
+          findings: []
+        }
+      }
+    }
+  })
+
+  const post = (body: Record<string, unknown>) =>
+    fetch(baseUrl + '/api/review', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+      body: JSON.stringify({
+        repo: 'u7-u7/next-chapter',
+        base: 'opencr/demo-base-91f022f',
+        head: 'opencr/demo-head-07ba5ae',
+        mode: 'auto',
+        ...body
+      })
+    })
+
+  try {
+    const cfg = await (await fetch(baseUrl + '/api/config')).json()
+    assert.equal(cfg.modes.auto.defaultModel, 'local-model')
+    assert.equal(cfg.limits.maxModelIdLength, 128)
+
+    const home = await (await fetch(baseUrl + '/')).text()
+    assert.ok(home.includes('settings-dialog'))
+    assert.ok(!home.includes('focus-input') && !home.includes('budget-input'))
+
+    assert.equal((await post({})).status, 200)
+    assert.equal((await post({ model: '' })).status, 200)
+    assert.equal((await post({ model: 'vendor/model-name:v2' })).status, 200)
+    assert.deepEqual(seenModels, [undefined, undefined, 'vendor/model-name:v2'])
+
+    for (const model of ['sk-1234567890abcdefghij', 'bad model', 'x'.repeat(129), 7, 'a//b']) {
+      const res = await post({ model })
+      assert.equal(res.status, 400, String(model))
+    }
+    assert.equal((await post({ apiKey: 'nope', model: 'ok-model' })).status, 400)
+    assert.equal((await post({ baseUrl: 'http://evil.example' })).status, 400)
+    assert.equal(seenModels.length, 3)
+  } finally {
+    await close()
   }
 })

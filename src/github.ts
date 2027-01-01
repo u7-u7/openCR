@@ -1,4 +1,5 @@
-import { check, type Change, type Source } from './engine.ts'
+import { spawnSync } from 'node:child_process'
+import { check, instruction, prepare, type Task, type Change, type Source } from './engine.ts'
 import { request } from './http.ts'
 
 export type Target = { repo: string } & ({ pr: number } | { base: string; head: string })
@@ -25,10 +26,38 @@ function sha(value: unknown) {
   return value.toLowerCase()
 }
 
-export async function github(input: Target, token?: string) {
-  const get = (route: string) => request(`https://api.github.com/repos/${input.repo}/${route}`, 'GitHub', {
-    headers: { Accept: 'application/vnd.github+json', ...(token && { Authorization: 'Bearer ' + token }) }
-  }, 16_000_000)
+function ghGet(endpoint: string) {
+  const { HOME, PATH } = process.env
+  const run = spawnSync('gh', ['api', '--hostname', 'github.com', '--method', 'GET', endpoint], {
+    env: { HOME, PATH, GH_PROMPT_DISABLED: '1', GH_NO_UPDATE_NOTIFIER: '1', GH_NO_EXTENSION_UPDATE_NOTIFIER: '1' },
+    stdio: ['ignore', 'pipe', 'ignore'], timeout: 120_000, killSignal: 'SIGKILL', maxBuffer: 16_000_000
+  })
+  const code = (run.error as NodeJS.ErrnoException | undefined)?.code
+  check(code !== 'ETIMEDOUT', 'gh api 请求超时')
+  check(code !== 'ENOBUFS', 'gh api 响应超过 16 MB')
+  check(!run.error && run.status === 0, 'gh api 读取失败，请检查本机 gh、当前账号与仓库地址')
+  try {
+    return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(run.stdout))
+  } catch {
+    throw new Error('gh api 响应格式无效')
+  }
+}
+
+export async function github(input: Target, token?: string, client = 'api') {
+  check(client === 'api' || client === 'gh', 'OPENCR_GITHUB_CLIENT 仅支持 api 或 gh')
+  if (client === 'gh') {
+    input = target('pr' in input ? { repo: input.repo, pr: String(input.pr) } : input)
+    const repo = ghGet('repos/' + input.repo)
+    check(repo?.private === false && repo.visibility === 'public' &&
+      repo.full_name?.toLowerCase() === input.repo.toLowerCase(), 'gh 仅支持名称匹配的公开仓库')
+  }
+  const get = async (route: string) => {
+    const endpoint = `repos/${input.repo}/${route}`
+    if (client === 'gh') return ghGet(endpoint)
+    return request('https://api.github.com/' + endpoint, 'GitHub', {
+      headers: { Accept: 'application/vnd.github+json', ...(token && { Authorization: 'Bearer ' + token }) }
+    }, 16_000_000)
+  }
   const resolve = async (ref: string) => full.test(ref) ? sha(ref) : sha((await get('commits/' + encodeURIComponent(ref)))?.sha)
   let base: string, head: string
   let meta: Pick<Source, 'pr' | 'expectedFiles'> = {}
@@ -47,4 +76,36 @@ export async function github(input: Target, token?: string) {
     'GitHub compare 不完整或过大')
   const source: Source = { repo: input.repo, base, head, mergeBase: sha(result.merge_base_commit?.sha), commits: result.total_commits, ...meta }
   return { source, files: result.files as Change[] }
+}
+
+function validPath(path: string) {
+  return typeof path === 'string' && !/[\0\uD800-\uDFFF]/u.test(path) &&
+    path.split('/').every(part => part && part !== '.' && part !== '..')
+}
+
+// Only replay complete exports. Skipped patch bytes cannot be reconstructed from warnings.
+export function replayTask(input: { instruction: string; task: Task }) {
+  check(input?.instruction === instruction && input.task?.version === 1, '需要当前版本的 export 任务')
+  const { source, files, budget, focus } = input.task
+  check(typeof source?.repo === 'string' && Number.isSafeInteger(source.commits) && source.commits >= 0 &&
+    Array.isArray(files) && files.length > 0 && files.length < 300, '任务来源或文件数量无效')
+  const { repo, base, head, mergeBase, commits, pr, expectedFiles } = source
+  target({ repo, base: sha(base), head: sha(head) })
+  const pinned: Source = { repo, base, head, mergeBase: sha(mergeBase), commits }
+  if (pr !== undefined) {
+    check(Number.isSafeInteger(pr) && pr > 0 && expectedFiles === files.length, 'PR 编号或文件数不符')
+    Object.assign(pinned, { pr, expectedFiles })
+  }
+  check(typeof focus === 'string' && typeof budget === 'number', '缺少审查重点或预算')
+  for (const file of files) {
+    check(validPath(file?.filename) && ['added', 'removed', 'modified', 'renamed', 'copied', 'changed'].includes(file.status) &&
+      (file.previous_filename === undefined || validPath(file.previous_filename)) &&
+      (file.status !== 'renamed' || file.previous_filename !== undefined) &&
+      (file.status !== 'added' || file.deletions === 0) && (file.status !== 'removed' || file.additions === 0) &&
+      file.additions + file.deletions > 0, '任务文件信息无效')
+  }
+  const task = prepare(pinned, files, focus, budget)
+  check(!task.warnings.length && JSON.stringify({ instruction, task }) === JSON.stringify(input),
+    '任务不完整或校验不符，请使用未经修改的完整 export 文件')
+  return task
 }

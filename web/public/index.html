@@ -1,168 +1,247 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="dark">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>openCR · 只读 GitHub 代码审查</title>
+  <title>openCR · 只读代码审查工作台</title>
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
-  <div class="page-shell">
-    <header class="site-header">
-      <div class="brand-group">
-        <span class="brand-mark" aria-hidden="true">
-          <svg viewBox="0 0 28 28" width="28" height="28" fill="none">
-            <rect x="1.5" y="1.5" width="25" height="25" rx="7" fill="#18181B"/>
-            <path d="M10.5 9.5L6.5 14L10.5 18.5" stroke="#F7F6F2" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
-            <path d="M17.5 9.5L21.5 14L17.5 18.5" stroke="#E06D53" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
-            <circle cx="14" cy="14" r="1.9" fill="#F7F6F2"/>
-          </svg>
-        </span>
-        <div>
-          <div class="brand-title-row">
-            <h1 class="brand-name">openCR</h1>
-            <span class="brand-tag">只读审查</span>
+  <div class="app-shell">
+    <!-- Compact Brand & Utility Bar -->
+    <header class="topbar">
+      <div class="topbar-inner">
+        <div class="topbar-left">
+          <div class="brand">
+            <span class="brand-icon" aria-hidden="true">
+              <svg viewBox="0 0 28 28" width="26" height="26" fill="none">
+                <rect x="1" y="1" width="26" height="26" rx="7" class="brand-icon-bg"/>
+                <circle cx="9.5" cy="8.5" r="2.3" class="brand-icon-base"/>
+                <circle cx="9.5" cy="19.5" r="2.3" class="brand-icon-base"/>
+                <line x1="9.5" y1="10.8" x2="9.5" y2="17.2" class="brand-icon-stem" stroke-width="1.8"/>
+                <path d="M9.5 17C9.5 13.8 13.2 13.2 16 12.1C17.8 11.4 18.8 10.3 18.8 8.8" class="brand-icon-branch" stroke-width="2" stroke-linecap="round"/>
+                <circle cx="18.8" cy="8.5" r="2.6" class="brand-icon-head"/>
+                <path d="M15.4 18.4L17.4 20.4L21.3 16.4" class="brand-icon-check" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+            </span>
+            <span class="brand-name">openCR</span>
+            <span class="brand-role">只读审查</span>
           </div>
-          <p class="brand-subtitle">输入仓库地址，下拉选择分支，直接发起代码审查</p>
         </div>
-      </div>
-      <div class="env-badges" id="env-badges" aria-label="本机运行状态">
-        <span class="env-pill">仅本机回环</span>
-        <span class="env-pill" id="github-auth-badge">检测中…</span>
+
+        <div class="topbar-right">
+          <div class="env-popover-wrap" id="env-popover-wrap">
+            <button
+              type="button"
+              id="env-status-btn"
+              class="topbar-btn env-status-btn"
+              aria-expanded="false"
+              aria-controls="env-popover"
+            >
+              <span class="led-dot" id="env-led-dot" aria-hidden="true"></span>
+              <span class="env-status-label" id="env-status-label">检测中</span>
+              <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true" class="icon-chevron">
+                <path d="M4.5 6.5L8 10L11.5 6.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+            </button>
+
+            <div class="popover-panel env-popover" id="env-popover" hidden role="region" aria-label="运行环境与安全边界">
+              <div class="popover-header">
+                <span class="popover-title">本机运行状态</span>
+                <span class="mono-tag">127.0.0.1</span>
+              </div>
+              <dl class="env-dl">
+                <div class="env-dl-row">
+                  <dt>GitHub 访问</dt>
+                  <dd id="env-github-detail">检测中…</dd>
+                </div>
+                <div class="env-dl-row">
+                  <dt>Codex CLI</dt>
+                  <dd id="env-codex-detail">检测中…</dd>
+                </div>
+                <div class="env-dl-row">
+                  <dt>API 模式</dt>
+                  <dd id="env-auto-detail">检测中…</dd>
+                </div>
+                <div class="env-dl-row">
+                  <dt>安全边界</dt>
+                  <dd>不克隆仓库 · 不执行目标代码 · 凭据仅由服务端读取</dd>
+                </div>
+              </dl>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            id="settings-btn"
+            class="topbar-btn settings-btn"
+            aria-haspopup="dialog"
+            aria-label="模型设置"
+            title="模型设置"
+          >
+            <svg viewBox="0 0 16 16" width="16" height="16" fill="none" aria-hidden="true">
+              <circle cx="8" cy="8" r="5.9" stroke="currentColor" stroke-width="2" stroke-dasharray="2.3 2.3"/>
+              <circle cx="8" cy="8" r="4.1" stroke="currentColor" stroke-width="1.5"/>
+              <circle cx="8" cy="8" r="1.5" stroke="currentColor" stroke-width="1.4"/>
+            </svg>
+            <span class="settings-btn-label">模型设置</span>
+          </button>
+
+          <button
+            type="button"
+            id="theme-toggle-btn"
+            class="topbar-btn icon-only-btn"
+            aria-label="切换浅色主题"
+            title="切换浅色/深色主题"
+          >
+            <svg viewBox="0 0 16 16" width="16" height="16" fill="none" aria-hidden="true" class="theme-icon theme-icon-sun">
+              <circle cx="8" cy="8" r="3" stroke="currentColor" stroke-width="1.5"/>
+              <path d="M8 1.5V3M8 13V14.5M1.5 8H3M13 8H14.5M3.4 3.4L4.5 4.5M11.5 11.5L12.6 12.6M12.6 3.4L11.5 4.5M4.5 11.5L3.4 12.6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+            </svg>
+            <svg viewBox="0 0 16 16" width="16" height="16" fill="none" aria-hidden="true" class="theme-icon theme-icon-moon">
+              <path d="M13.2 9.9A5.4 5.4 0 0 1 6.1 2.8a5.5 5.5 0 1 0 7.1 7.1Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
+            </svg>
+          </button>
+        </div>
       </div>
     </header>
 
-    <main class="main-stack">
-      <section class="workbench-card" aria-labelledby="workbench-heading">
-        <h2 id="workbench-heading" class="sr-only">选择仓库与分支并开始代码审查</h2>
+    <!-- Main Workspace -->
+    <main class="workspace" id="workspace-root" data-has-result="false">
+      <!-- Editorial Header + Integrated Live Git Diff Artwork -->
+      <section class="stage-hero" id="compare-stage" data-graph-state="idle" aria-labelledby="page-heading">
+        <div class="hero-copy">
+          <h1 id="page-heading" class="page-title">新建代码审查</h1>
+          <p class="page-lead" id="topology-caption">分析待审分支相对基准分支的新增改动，不克隆也不写入仓库。</p>
+        </div>
 
+        <div class="hero-topology" aria-hidden="true">
+          <svg class="topology-svg" viewBox="0 0 460 104" preserveAspectRatio="xMidYMid meet" fill="none">
+            <!-- Subtle technical coordinate ticks -->
+            <g class="topo-ticks">
+              <line x1="28" y1="8" x2="28" y2="96"/>
+              <line x1="124" y1="8" x2="124" y2="96"/>
+              <line x1="220" y1="8" x2="220" y2="96"/>
+              <line x1="316" y1="8" x2="316" y2="96"/>
+              <line x1="412" y1="8" x2="412" y2="96"/>
+            </g>
+
+            <!-- Soft ambient glow under diff curve -->
+            <path d="M172 32 C216 32, 224 72, 272 72 L396 72" class="topo-diff-glow"/>
+
+            <!-- Base trunk rail -->
+            <line x1="18" y1="32" x2="172" y2="32" class="topo-line topo-base-line"/>
+            <line x1="172" y1="32" x2="444" y2="32" class="topo-line topo-base-tail"/>
+
+            <!-- Past commit dot -->
+            <circle cx="48" cy="32" r="3.2" class="topo-dot-muted"/>
+
+            <!-- Base endpoint node -->
+            <circle cx="104" cy="32" r="8.5" class="topo-ring-base"/>
+            <circle cx="104" cy="32" r="4.5" class="topo-dot-base"/>
+            <text x="104" y="16" text-anchor="middle" class="topo-svg-label topo-svg-label-base" id="topo-base-label">基准</text>
+
+            <!-- Fork node (shared ancestor) -->
+            <circle cx="172" cy="32" r="6.5" class="topo-ring-merge"/>
+            <circle cx="172" cy="32" r="3.2" class="topo-dot-merge"/>
+
+            <!-- Head branch diff curve -->
+            <path d="M172 32 C216 32, 224 72, 272 72 L396 72" class="topo-line topo-diff-curve"/>
+            <path d="M172 32 C216 32, 224 72, 272 72 L396 72" class="topo-line topo-diff-flow"/>
+
+            <!-- Intermediate commit dot on diff -->
+            <circle cx="294" cy="72" r="3.5" class="topo-dot-head-mid"/>
+
+            <!-- Direction chevron -->
+            <path d="M342 67L349 72L342 77" class="topo-arrow" stroke-linecap="round" stroke-linejoin="round"/>
+
+            <!-- Head endpoint node -->
+            <circle cx="396" cy="72" r="9.5" class="topo-ring-head"/>
+            <circle cx="396" cy="72" r="4.8" class="topo-dot-head"/>
+            <text x="396" y="96" text-anchor="middle" class="topo-svg-label topo-svg-label-head" id="topo-head-label">待审改动</text>
+            <text x="294" y="96" text-anchor="middle" class="topo-svg-label topo-svg-label-scope" id="topo-scope-label">增量范围</text>
+          </svg>
+        </div>
+      </section>
+
+      <!-- Primary Workbench Surface -->
+      <section class="workbench" aria-label="选择仓库与分支发起审查">
         <form id="review-form" novalidate>
-          <!-- Step 1: Repository -->
-          <div class="field-block">
-            <div class="field-label-row">
-              <label for="repo-input" class="field-label">
-                <span class="step-index">1</span>
-                GitHub 仓库地址
-              </label>
-              <span class="field-hint">支持 https://github.com/owner/repo 或 owner/repo</span>
-            </div>
-            <div class="repo-input-row">
+          <!-- Row 1: Repository Input Strip -->
+          <div class="repo-strip">
+            <div class="repo-bar" id="repo-bar">
+              <span class="repo-bar-icon" aria-hidden="true">
+                <svg viewBox="0 0 16 16" width="17" height="17" fill="none">
+                  <path d="M3.25 2.5A1.25 1.25 0 0 1 4.5 1.25h7.25a1 1 0 0 1 1 1v10.25a1 1 0 0 1-1 1H4.5a1.25 1.25 0 0 0-1.25 1.25M3.25 2.5v12.25M3.25 12.5A1.25 1.25 0 0 1 4.5 11.25h8.25" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+              </span>
+              <label for="repo-input" class="sr-only">GitHub 仓库地址</label>
               <input
                 id="repo-input"
                 name="repo"
                 type="text"
-                class="text-input mono-input"
-                placeholder="https://github.com/u7-u7/next-chapter 或 u7-u7/next-chapter"
+                class="repo-input mono-text"
+                placeholder="输入 GitHub 仓库，如 owner/repo 或 https://github.com/owner/repo"
                 autocomplete="off"
                 autocapitalize="off"
                 spellcheck="false"
                 aria-describedby="repo-status"
               >
-              <button type="button" id="load-repo-btn" class="secondary-btn">读取分支</button>
+              <kbd class="kbd-hint" id="repo-kbd-hint" aria-hidden="true">/</kbd>
+              <button
+                type="button"
+                id="clear-repo-btn"
+                class="icon-ghost-btn"
+                aria-label="清空仓库输入"
+                title="清空"
+                hidden
+              >
+                <svg viewBox="0 0 16 16" width="15" height="15" fill="none" aria-hidden="true">
+                  <path d="M4.5 4.5L11.5 11.5M11.5 4.5L4.5 11.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+                </svg>
+              </button>
+              <button type="button" id="load-repo-btn" class="btn-outline repo-load-btn">
+                <span id="load-repo-btn-text">读取分支</span>
+              </button>
             </div>
+
             <div id="repo-status" class="repo-status" aria-live="polite">
-              输入仓库后将自动从 GitHub 读取仓库信息与真实分支列表
+              <span class="status-hint-text">粘贴仓库地址自动读取分支</span>
+              <span class="repo-meta-sep" aria-hidden="true">·</span>
+              <button type="button" id="sample-repo-btn" class="sample-repo-btn mono-text">
+                试试 u7-u7/next-chapter
+              </button>
             </div>
           </div>
 
-          <!-- Step 2: Head Branch -->
-          <div class="field-block">
-            <div class="field-label-row">
-              <label for="head-branch-input" class="field-label">
-                <span class="step-index">2</span>
-                待审分支
-              </label>
-              <span class="field-hint" id="branch-count-hint">请先加载仓库</span>
-            </div>
-            <div class="combobox" id="head-combobox">
-              <div class="combobox-control">
-                <input
-                  id="head-branch-input"
-                  type="text"
-                  class="text-input mono-input combobox-input"
-                  role="combobox"
-                  aria-autocomplete="list"
-                  aria-expanded="false"
-                  aria-controls="head-branch-listbox"
-                  aria-haspopup="listbox"
-                  placeholder="加载仓库后可搜索或下拉选择待审分支"
-                  autocomplete="off"
-                  autocapitalize="off"
-                  spellcheck="false"
-                  disabled
-                >
-                <button
-                  type="button"
-                  id="head-branch-toggle"
-                  class="combobox-toggle"
-                  aria-label="展开或收起待审分支列表"
-                  aria-controls="head-branch-listbox"
-                  disabled
-                >
-                  <svg viewBox="0 0 20 20" width="16" height="16" fill="none" aria-hidden="true">
-                    <path d="M5.5 7.75L10 12.25L14.5 7.75" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
-                  </svg>
-                </button>
-              </div>
-              <div class="combobox-dropdown" id="head-branch-dropdown" hidden>
-                <ul
-                  id="head-branch-listbox"
-                  class="combobox-listbox"
-                  role="listbox"
-                  aria-label="待审分支列表"
-                ></ul>
-                <div class="combobox-footer" id="head-branch-footer" hidden></div>
-              </div>
-            </div>
-          </div>
-
-          <!-- Comparison Direction -->
-          <div class="compare-panel" id="compare-panel" hidden>
-            <div class="compare-header">
-              <span class="compare-caption">比较方向（三点比较：共同祖先 → 待审分支）</span>
-              <button type="button" id="change-base-btn" class="inline-link-btn">切换基准分支</button>
-            </div>
-            <div class="compare-flow" aria-live="polite">
-              <div class="ref-chip">
-                <span class="ref-role">基准</span>
-                <span class="ref-name mono-text" id="compare-base-name">—</span>
-                <span class="ref-sha mono-text" id="compare-base-sha"></span>
-                <span class="ref-default-tag" id="compare-base-default" hidden>默认</span>
-              </div>
-              <span class="compare-arrow" aria-hidden="true">→</span>
-              <div class="ref-chip ref-chip-head">
-                <span class="ref-role">待审</span>
-                <span class="ref-name mono-text" id="compare-head-name">尚未选择</span>
-                <span class="ref-sha mono-text" id="compare-head-sha"></span>
-              </div>
-            </div>
-            <div class="preflight-banner" id="preflight-banner" hidden aria-live="polite"></div>
-          </div>
-
-          <!-- Advanced Options -->
-          <details class="advanced-panel" id="advanced-details">
-            <summary class="advanced-summary">
-              <span class="advanced-title">高级选项</span>
-              <span class="advanced-meta" id="advanced-summary-meta">默认基准分支 · 标准审查重点与预算</span>
-            </summary>
-            <div class="advanced-body">
-              <div class="field-block compact-block">
-                <div class="field-label-row">
-                  <label for="base-branch-input" class="field-label sub-label">基准分支（base）</label>
-                  <button type="button" id="reset-base-btn" class="inline-link-btn" hidden>恢复仓库默认分支</button>
+          <!-- Row 2: Branch Comparison Selectors -->
+          <div class="branch-stage">
+            <div class="branch-grid">
+              <!-- Base Branch Selector -->
+              <div class="branch-slot branch-slot-base">
+                <div class="slot-header">
+                  <label for="base-branch-input" class="slot-label">
+                    <span class="slot-dot slot-dot-base" aria-hidden="true"></span>
+                    <span>基准分支</span>
+                  </label>
+                  <div class="slot-meta">
+                    <span class="slot-default-mark" id="compare-base-default" hidden>默认</span>
+                    <button type="button" id="reset-base-btn" class="text-action-btn" hidden>恢复默认</button>
+                  </div>
                 </div>
+
                 <div class="combobox" id="base-combobox">
                   <div class="combobox-control">
                     <input
                       id="base-branch-input"
                       type="text"
-                      class="text-input mono-input combobox-input"
+                      class="field-input mono-text combobox-input"
                       role="combobox"
                       aria-autocomplete="list"
                       aria-expanded="false"
                       aria-controls="base-branch-listbox"
                       aria-haspopup="listbox"
-                      placeholder="默认使用仓库 default_branch"
+                      placeholder="自动读取仓库默认分支"
                       autocomplete="off"
                       autocapitalize="off"
                       spellcheck="false"
@@ -176,8 +255,8 @@
                       aria-controls="base-branch-listbox"
                       disabled
                     >
-                      <svg viewBox="0 0 20 20" width="16" height="16" fill="none" aria-hidden="true">
-                        <path d="M5.5 7.75L10 12.25L14.5 7.75" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+                      <svg viewBox="0 0 16 16" width="15" height="15" fill="none" aria-hidden="true">
+                        <path d="M5 6.25L8 3.5L11 6.25M5 9.75L8 12.5L11 9.75" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/>
                       </svg>
                     </button>
                   </div>
@@ -193,72 +272,202 @@
                 </div>
               </div>
 
-              <div class="advanced-grid">
-                <div class="field-block compact-block">
-                  <label for="focus-input" class="field-label sub-label">审查重点（可选）</label>
-                  <input
-                    id="focus-input"
-                    name="focus"
-                    type="text"
-                    maxlength="500"
-                    class="text-input"
-                    placeholder="功能正确性、可靠性与数据完整性"
-                  >
+              <!-- Bidirectional Swap Connector -->
+              <div class="branch-connector">
+                <button
+                  type="button"
+                  id="swap-branches-btn"
+                  class="swap-btn"
+                  aria-label="交换基准分支与待审分支"
+                  title="交换比较方向"
+                  disabled
+                >
+                  <svg viewBox="0 0 16 16" width="16" height="16" fill="none" aria-hidden="true" class="swap-icon-horiz">
+                    <path d="M3 5.25H13M10.25 2.75L13 5.25L10.25 7.75M13 10.75H3M5.75 8.25L3 10.75L5.75 13.25" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/>
+                  </svg>
+                  <svg viewBox="0 0 16 16" width="16" height="16" fill="none" aria-hidden="true" class="swap-icon-vert">
+                    <path d="M5.25 3V13M2.75 5.75L5.25 3L7.75 5.75M10.75 13V3M8.25 10.25L10.75 13L13.25 10.25" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/>
+                  </svg>
+                  <span class="swap-btn-label">交换方向</span>
+                </button>
+              </div>
+
+              <!-- Head Branch Selector -->
+              <div class="branch-slot branch-slot-head">
+                <div class="slot-header">
+                  <label for="head-branch-input" class="slot-label">
+                    <span class="slot-dot slot-dot-head" aria-hidden="true"></span>
+                    <span>待审分支</span>
+                  </label>
+                  <div class="slot-meta">
+                    <span class="slot-count" id="branch-count-hint">未加载仓库</span>
+                  </div>
                 </div>
-                <div class="field-block compact-block">
-                  <label for="budget-input" class="field-label sub-label">补丁预算（字节，可选）</label>
-                  <input
-                    id="budget-input"
-                    name="budget"
-                    type="number"
-                    min="1"
-                    max="1000000"
-                    step="1000"
-                    class="text-input mono-input"
-                    placeholder="120000"
-                  >
+
+                <div class="combobox" id="head-combobox">
+                  <div class="combobox-control">
+                    <input
+                      id="head-branch-input"
+                      type="text"
+                      class="field-input mono-text combobox-input combobox-input-head"
+                      role="combobox"
+                      aria-autocomplete="list"
+                      aria-expanded="false"
+                      aria-controls="head-branch-listbox"
+                      aria-haspopup="listbox"
+                      placeholder="搜索或选择要审查的分支…"
+                      autocomplete="off"
+                      autocapitalize="off"
+                      spellcheck="false"
+                      disabled
+                    >
+                    <button
+                      type="button"
+                      id="head-branch-toggle"
+                      class="combobox-toggle"
+                      aria-label="展开或收起待审分支列表"
+                      aria-controls="head-branch-listbox"
+                      disabled
+                    >
+                      <svg viewBox="0 0 16 16" width="15" height="15" fill="none" aria-hidden="true">
+                        <path d="M5 6.25L8 3.5L11 6.25M5 9.75L8 12.5L11 9.75" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/>
+                      </svg>
+                    </button>
+                  </div>
+                  <div class="combobox-dropdown" id="head-branch-dropdown" hidden>
+                    <ul
+                      id="head-branch-listbox"
+                      class="combobox-listbox"
+                      role="listbox"
+                      aria-label="待审分支列表"
+                    ></ul>
+                    <div class="combobox-footer" id="head-branch-footer" hidden></div>
+                  </div>
                 </div>
               </div>
             </div>
-          </details>
 
-          <!-- Mode & Trigger -->
-          <div class="action-bar">
-            <div class="mode-selector" role="radiogroup" aria-label="服务端审查引擎模式" id="mode-group">
-              <label class="mode-option" id="mode-codex-card">
-                <input type="radio" name="mode" value="codex" id="mode-codex-radio">
-                <span class="mode-option-head">
-                  <span class="status-dot" id="mode-codex-dot" aria-hidden="true"></span>
-                  <span class="mode-name">Codex CLI</span>
-                </span>
-                <span class="mode-desc" id="mode-codex-desc">检测服务端状态…</span>
-              </label>
-              <label class="mode-option" id="mode-auto-card">
-                <input type="radio" name="mode" value="auto" id="mode-auto-radio">
-                <span class="mode-option-head">
-                  <span class="status-dot" id="mode-auto-dot" aria-hidden="true"></span>
-                  <span class="mode-name">API Key 模式</span>
-                </span>
-                <span class="mode-desc" id="mode-auto-desc">检测服务端状态…</span>
-              </label>
+            <!-- Inline Preflight Notice (only shown on same-branch / same-SHA) -->
+            <div class="preflight-strip" id="preflight-banner" hidden aria-live="polite"></div>
+          </div>
+
+          <!-- Row 3: Active engine readout & Primary CTA -->
+          <div class="control-bar">
+            <div class="control-bar-left">
+              <span class="engine-summary" id="engine-summary" aria-live="polite">
+                <span class="led-dot" id="engine-dot" aria-hidden="true"></span>
+                <span class="engine-summary-text" id="engine-summary-text">检测审查引擎中…</span>
+                <button type="button" id="engine-fix-btn" class="text-action-btn" hidden>前往模型设置</button>
+              </span>
+              <span class="control-status-text is-warn" id="engine-pref-note" hidden></span>
             </div>
 
-            <div class="submit-block">
-              <button type="submit" id="start-review-btn" class="primary-btn" disabled>开始 CR</button>
-              <p class="submit-note" id="submit-note">凭据仅由服务端环境变量读取，浏览器不保存也不传输密钥</p>
+            <div class="control-bar-right">
+              <button type="submit" id="start-review-btn" class="btn-primary" disabled>
+                <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true" class="btn-play-icon">
+                  <path d="M4.5 3.1L12.7 8L4.5 12.9V3.1Z" fill="currentColor"/>
+                </svg>
+                <span class="spinner btn-spinner" id="start-review-spinner" hidden aria-hidden="true"></span>
+                <span id="start-review-text">开始 CR</span>
+              </button>
             </div>
           </div>
         </form>
       </section>
 
-      <!-- Results Area -->
-      <section id="result-section" class="result-section" hidden aria-live="polite"></section>
+      <!-- Results Workspace -->
+      <section id="result-section" class="result-panel" hidden aria-live="polite"></section>
     </main>
 
-    <footer class="site-footer">
-      <span>openCR · 只读 GitHub 补丁审查 · 不克隆、不执行被审代码、不写入目标仓库</span>
+    <footer class="footer-bar">
+      <span>openCR · 仅本机回环运行 · 只读分析补丁，不执行被审代码</span>
     </footer>
   </div>
+
+  <dialog id="settings-dialog" class="settings-dialog" aria-labelledby="settings-title" aria-describedby="settings-desc">
+    <form id="settings-form" novalidate>
+      <header class="dlg-head">
+        <div>
+          <h2 id="settings-title" class="dlg-title">模型设置</h2>
+          <p id="settings-desc" class="dlg-desc">选择审查引擎与模型。偏好只保存在当前浏览器，密钥由服务端读取。</p>
+        </div>
+        <button type="button" id="settings-close-btn" class="icon-ghost-btn" aria-label="关闭模型设置">
+          <svg viewBox="0 0 16 16" width="16" height="16" fill="none" aria-hidden="true">
+            <path d="M4.5 4.5L11.5 11.5M11.5 4.5L4.5 11.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+          </svg>
+        </button>
+      </header>
+
+      <div class="dlg-notice" id="settings-notice" role="status" hidden></div>
+
+      <fieldset class="engine-fieldset">
+        <legend class="dlg-label">审查引擎</legend>
+        <div class="engine-options">
+          <label class="engine-option" id="engine-option-codex">
+            <input type="radio" name="engine" value="codex" id="engine-radio-codex">
+            <span class="engine-option-main">
+              <span class="engine-option-head">
+                <span class="engine-option-name">Codex CLI</span>
+                <span class="engine-state"><span class="led-dot" id="engine-state-dot-codex" aria-hidden="true"></span><span id="engine-state-codex">检测中</span></span>
+              </span>
+              <span class="engine-option-detail" id="engine-detail-codex"></span>
+              <span class="engine-option-model mono-text" id="engine-model-codex"></span>
+            </span>
+          </label>
+          <label class="engine-option" id="engine-option-auto">
+            <input type="radio" name="engine" value="auto" id="engine-radio-auto">
+            <span class="engine-option-main">
+              <span class="engine-option-head">
+                <span class="engine-option-name">API 模式</span>
+                <span class="engine-state"><span class="led-dot" id="engine-state-dot-auto" aria-hidden="true"></span><span id="engine-state-auto">检测中</span></span>
+              </span>
+              <span class="engine-option-detail" id="engine-detail-auto"></span>
+              <span class="engine-option-model mono-text" id="engine-model-auto"></span>
+            </span>
+          </label>
+        </div>
+      </fieldset>
+
+      <div class="setup-guide" id="guide-codex" hidden>
+        <p class="setup-guide-title">启用 Codex CLI</p>
+        <p class="setup-guide-text">在本机安装并登录 Codex CLI，确认终端中 <code>codex --version</code> 可用后重启 openCR Web 并刷新本页。</p>
+      </div>
+      <div class="setup-guide" id="guide-auto" hidden>
+        <p class="setup-guide-title">启用 API 模式</p>
+        <p class="setup-guide-text">在 openCR 目录的 <code>.env</code> 中配置，仅由服务端读取：</p>
+<pre class="setup-guide-code" tabindex="0">OPENCR_BASE_URL=https://api.example.com/v1
+OPENCR_MODEL=your-model
+OPENCR_API_KEY=按需填写</pre>
+        <p class="setup-guide-text">然后运行 <code>node --env-file=.env web/server.ts</code> 并刷新本页。端点与密钥不会进入浏览器。</p>
+      </div>
+
+      <div class="dlg-field">
+        <div class="dlg-label-row">
+          <label for="model-input" class="dlg-label">模型 ID <span class="dlg-optional">可选</span></label>
+        </div>
+        <input
+          id="model-input"
+          type="text"
+          class="field-input mono-text"
+          maxlength="128"
+          autocomplete="off"
+          autocapitalize="off"
+          spellcheck="false"
+          aria-describedby="model-help model-error"
+        >
+        <p class="dlg-help" id="model-help">留空则跟随服务端默认。只填写模型名称，不要填写密钥。</p>
+        <p class="dlg-error" id="model-error" role="alert" hidden></p>
+      </div>
+
+      <footer class="dlg-foot">
+        <button type="button" id="settings-reset-btn" class="text-action-btn">恢复默认</button>
+        <div class="dlg-foot-actions">
+          <button type="button" id="settings-cancel-btn" class="btn-outline">取消</button>
+          <button type="submit" id="settings-save-btn" class="btn-primary btn-compact">保存</button>
+        </div>
+      </footer>
+    </form>
+  </dialog>
 
   <script type="module" src="/app.js"></script>
 </body>

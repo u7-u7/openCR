@@ -18,7 +18,7 @@ node dist/cli.js --help
 npm run web
 ```
 
-打开 <http://127.0.0.1:4173>，输入 `owner/name` 或 GitHub 仓库地址，确认 **基准分支 → 待审分支**，选择可用模式并点击「开始 CR」。基准默认是仓库的默认分支，可在高级选项修改。相同提交或无增量时不会调用模型。服务用 Ctrl+C 关闭，刷新页面会清空结果。
+打开 <http://127.0.0.1:4173>，输入 `owner/name` 或 GitHub 仓库地址，确认 **基准分支 → 待审分支**，选择可用模式并点击「开始 CR」。基准默认是仓库的默认分支，可直接在页面上修改。审查引擎与模型在右上角「模型设置」里选择，偏好仅保存在当前浏览器。相同提交或无增量时不会调用模型。服务用 Ctrl+C 关闭，刷新页面会清空结果。
 
 - `npm run build` 检查 CLI、Web 服务和测试的类型及前端脚本语法，将 CLI 编译到 `dist/`。Web 直接运行仓库中的 TypeScript 和静态文件，无需打包前端。
 - 在源码目录也可直接用 `node src/cli.ts --help`、`npm run review -- --help` 或 `node web/server.ts`。用于 JSON 管道时请直接调用 Node 或用 `npm run --silent review -- …`。
@@ -48,11 +48,26 @@ node src/cli.ts codex --repo owner/name --base main --head feature --format json
 node src/cli.ts claude --repo owner/name --pr 42 --model sonnet
 ```
 
-CLI 的 `--model` 优先于各自的 `OPENCR_CODEX_MODEL` 或 `OPENCR_CLAUDE_MODEL`。网页使用默认 Codex 模型，检测到二进制不代表登录有效或账号有模型权限。
+CLI 的 `--model` 优先于各自的 `OPENCR_CODEX_MODEL` 或 `OPENCR_CLAUDE_MODEL`。网页默认使用服务端 `OPENCR_CODEX_MODEL` 或内置默认 Codex 模型，也可在「模型设置」里指定模型 ID（仅传给 `--model`）。检测到二进制不代表登录有效或账号有模型权限。
 
 - Codex 在临时目录用 `exec`、只读沙箱、严格配置、临时会话和单模型清单运行。仅传递 HOME、PATH、CODEX_HOME。禁用 shell、编辑工具、插件、钩子、搜索、项目指令、记忆、子代理等。固定指令和输出 Schema 与标准输入中的任务分开传递。仅接受完整、无工具事件的最终 JSON。
 - Claude Code 仅用官方端点。隔离 HOME，开启 bare、safe-mode、restricted、严格 MCP 配置，关闭工具、斜杠命令和会话保存，仅接受成功结束的单轮结果。该模式不复用 OAuth 登录，不继承 GitHub 或通用模型密钥。请避免在有强制管理插件或钩子的环境使用。自定义端点请走 API。
 - 本机 CLI 超时 180 秒，输出上限 2 MB。不同版本可能改变工具注册和事件格式。升级或切换模型后先用合成任务验证隔离，无法确认时使用 API 或手工桥接。
+
+### 公开 PR 首次取数与固定复审
+
+匿名访问 GitHub 遇到限流时，已安装并配置官方 GitHub CLI 的用户可为单条命令指定 `gh`。无需导出令牌或安装 npm 包。
+
+```sh
+mkdir -p runs
+OPENCR_GITHUB_CLIENT=gh node src/cli.ts export --pr https://github.com/owner/name/pull/42 > runs/pr42.json
+# 确认导出退出码为 0，核对 source、文件清单和补丁后再审
+node src/cli.ts codex --task runs/pr42.json --format json
+```
+
+- CLI 的 `export`、`codex`、`auto`、`claude` 在线取数均可选 `gh`。默认 `api` 保持匿名或显式令牌方式。网页不受影响。只使用本机可信 PATH 中的 gh 和默认配置下的当前账号，固定向 github.com 发 GET，先核对仓库全名与公开状态，再沿用固定 SHA 的 compare。每次请求最多 120 秒、16 MB。不会切换账号、自动回退或向 gh 传递环境令牌和模型密钥。
+- `codex --task` 不访问 GitHub，仍需可用的本机 Codex 和模型网络。只可另加 `--model`、`--format`。使用当前版本完整导出的 JSON（普通文件，最多 16 MB，保留字段顺序）。重新核对来源格式、预算、补丁行数、统计与任务 ID，拒绝缺补丁、有警告或被改动的任务。任务 ID 只能检查一致性，无法证明来源真实或 PR 仍是该版本。只复审可信来源的任务，模型结论可能变化。
+- 文本报告中每条问题附 GitHub 固定行链接。新增行指向 head，删除行指向共同祖先，重命名前的删除行使用旧路径。JSON 报告格式不变。
 
 ### API Key 与自部署
 
