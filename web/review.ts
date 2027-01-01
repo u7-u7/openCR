@@ -1,6 +1,7 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
+import { reviewModel as codexDefaultModel } from '../src/codex.ts'
 import { sanitizeDisplayText, UserInputError, validateSha } from './github.ts'
 
 export type ReviewMode = 'codex' | 'auto'
@@ -9,6 +10,7 @@ export type ModeStatus = {
   available: boolean
   label: string
   detail: string
+  defaultModel: string | null
 }
 
 export type ServerCapabilities = {
@@ -66,6 +68,7 @@ export type ReviewRunParams = {
   headSha: string
   focus?: string
   budget?: number
+  model?: string
 }
 
 export type ReviewRunResult = {
@@ -118,6 +121,49 @@ export function defaultProbeCodexBinary(env: NodeJS.ProcessEnv): boolean {
   }
 }
 
+export const MAX_MODEL_ID_LENGTH = 128
+
+// Mirrors the CLI: codex/claude accept short names only, API models may look like `vendor/name:tag`.
+const CODEX_MODEL_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/
+const API_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$/
+
+// Credentials must never travel as a model name, so refuse anything shaped like a token or key.
+export function looksLikeSecret(value: string): boolean {
+  return (
+    /^(?:sk|pk|rk)-[A-Za-z0-9_-]{8,}/i.test(value) ||
+    /^(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{8,}/.test(value) ||
+    /^github_pat_/i.test(value) ||
+    /^xox[a-z]-/i.test(value) ||
+    /^AIza[A-Za-z0-9_-]{20,}/.test(value) ||
+    /^AKIA[A-Z0-9]{12,}/.test(value) ||
+    /bearer/i.test(value) ||
+    (/^[A-Za-z0-9+_=-]{40,}$/.test(value) && !/[-._]/.test(value))
+  )
+}
+
+export function validateModelId(raw: unknown, mode: ReviewMode): string | undefined {
+  if (raw === undefined || raw === null || raw === '') return undefined
+  if (typeof raw !== 'string') throw new UserInputError('模型 ID 必须为文本')
+  const model = raw.trim()
+  if (!model) return undefined
+  if (model.length > MAX_MODEL_ID_LENGTH) throw new UserInputError(`模型 ID 不能超过 ${MAX_MODEL_ID_LENGTH} 个字符`)
+  if (looksLikeSecret(model)) throw new UserInputError('模型 ID 看起来像密钥，请只填写模型名称')
+  const pattern = mode === 'codex' ? CODEX_MODEL_RE : API_MODEL_RE
+  if (!pattern.test(model) || model.includes('..') || model.includes('//')) {
+    throw new UserInputError(
+      mode === 'codex'
+        ? 'Codex 模型 ID 仅支持字母、数字、点、下划线和连字符'
+        : 'API 模型 ID 仅支持字母、数字及 . _ - : / @ + 字符'
+    )
+  }
+  return model
+}
+
+function displayDefaultModel(value: string | undefined): string | null {
+  const text = sanitizeDisplayText(value?.trim() ?? '', MAX_MODEL_ID_LENGTH)
+  return text && !looksLikeSecret(text) ? text : null
+}
+
 export function detectCapabilities(config: RunnerConfig): ServerCapabilities {
   const env = config.env ?? process.env
   const cliPath = config.cliPath ?? resolve(config.repoRoot, 'src/cli.ts')
@@ -149,12 +195,14 @@ export function detectCapabilities(config: RunnerConfig): ServerCapabilities {
       codex: {
         available: codexAvailable,
         label: 'Codex CLI',
-        detail: codexDetail
+        detail: codexDetail,
+        defaultModel: displayDefaultModel(env.OPENCR_CODEX_MODEL) ?? codexDefaultModel
       },
       auto: {
         available: autoAvailable,
-        label: 'API Key 模式',
-        detail: autoDetail
+        label: 'API 模式',
+        detail: autoDetail,
+        defaultModel: displayDefaultModel(env.OPENCR_MODEL)
       }
     },
     defaultMode,
@@ -182,6 +230,10 @@ export function buildCliArgs(cliPath: string, params: ReviewRunParams): string[]
     '--format',
     'json'
   ]
+  const model = validateModelId(params.model, params.mode)
+  if (model !== undefined) {
+    args.push('--model', model)
+  }
   if (params.focus !== undefined) {
     args.push('--focus', params.focus)
   }
@@ -195,7 +247,7 @@ export function buildChildEnv(mode: ReviewMode, sourceEnv: NodeJS.ProcessEnv): N
   const childEnv: NodeJS.ProcessEnv = {}
   const copyKeys = ['PATH', 'LANG', 'LC_ALL', 'TZ', 'TMPDIR', 'OPENCR_GITHUB_TOKEN']
   if (mode === 'codex') {
-    copyKeys.push('HOME', 'CODEX_HOME')
+    copyKeys.push('HOME', 'CODEX_HOME', 'OPENCR_CODEX_MODEL')
   } else {
     copyKeys.push('OPENCR_BASE_URL', 'OPENCR_MODEL', 'OPENCR_API_KEY')
   }

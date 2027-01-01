@@ -12,7 +12,14 @@ import {
   preflightCompare,
   validateBranchRef
 } from '../github.ts'
-import { buildChildEnv, buildCliArgs, createCliRunner, detectCapabilities } from '../review.ts'
+import { reviewModel } from '../../src/codex.ts'
+import {
+  buildChildEnv,
+  buildCliArgs,
+  createCliRunner,
+  detectCapabilities,
+  validateModelId
+} from '../review.ts'
 
 const SHA_BASE = '91f022f6712dfe6b53e3e31020a3f10f8fa27ea3'
 const SHA_HEAD = '07ba5aeeb3d38194d75d3a06f9a9ab8f7ef2b929'
@@ -470,5 +477,146 @@ test('detectCapabilities prefers codex when ready and falls back to auto otherwi
     assert.equal(autoOnly.modes.auto.available, true)
   } finally {
     rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+
+test('model ids are validated per mode, never accept keys, and default models follow server env', () => {
+  assert.equal(validateModelId(undefined, 'codex'), undefined)
+  assert.equal(validateModelId('  ', 'auto'), undefined)
+  assert.equal(validateModelId(' gpt-6.3-astra ', 'codex'), 'gpt-6.3-astra')
+  assert.equal(validateModelId('vendor/model-name:v1.2', 'auto'), 'vendor/model-name:v1.2')
+  assert.equal(validateModelId('skywork-large', 'auto'), 'skywork-large')
+
+  assert.throws(() => validateModelId('vendor/model', 'codex'))
+  for (const bad of [
+    'x'.repeat(129),
+    '-flag',
+    'a b',
+    'a..b',
+    'vendor//model',
+    'name;rm -rf',
+    '--model',
+    'sk-1234567890abcdefghij',
+    'ghp_1234567890abcdefghij',
+    'Bearer abcdef1234567890',
+    'A'.repeat(48)
+  ]) {
+    assert.throws(() => validateModelId(bad, 'auto'), bad)
+  }
+  assert.throws(() => validateModelId(42, 'auto'))
+
+  const args = buildCliArgs('cli.ts', {
+    mode: 'auto',
+    repo: 'u7-u7/next-chapter',
+    baseSha: SHA_BASE,
+    headSha: SHA_HEAD,
+    model: 'vendor/model:v1'
+  })
+  assert.equal(args[args.indexOf('--model') + 1], 'vendor/model:v1')
+  assert.throws(() =>
+    buildCliArgs('cli.ts', { mode: 'codex', repo: 'a/b', baseSha: SHA_BASE, headSha: SHA_HEAD, model: 'a/b' })
+  )
+
+  assert.equal(buildChildEnv('codex', { PATH: '/bin', OPENCR_CODEX_MODEL: 'my-codex', OPENCR_MODEL: 'api-m' }).OPENCR_CODEX_MODEL, 'my-codex')
+  assert.equal(buildChildEnv('auto', { PATH: '/bin', OPENCR_CODEX_MODEL: 'my-codex' }).OPENCR_CODEX_MODEL, undefined)
+
+  const dir = mkdtempSync(join(tmpdir(), 'opencr-model-cap-'))
+  try {
+    const cli = join(dir, 'cli.ts')
+    writeFileSync(cli, "const cmds = ['codex', 'auto'];", 'utf8')
+    const base = { repoRoot: dir, cliPath: cli, probeCodexBinary: () => true }
+    const withDefaults = detectCapabilities({ ...base, env: { OPENCR_BASE_URL: 'http://127.0.0.1:1/v1', OPENCR_MODEL: 'api-default' } })
+    assert.equal(withDefaults.modes.codex.defaultModel, reviewModel)
+    assert.equal(withDefaults.modes.auto.defaultModel, 'api-default')
+
+    const custom = detectCapabilities({ ...base, env: { OPENCR_CODEX_MODEL: 'my-codex' } })
+    assert.equal(custom.modes.codex.defaultModel, 'my-codex')
+    assert.equal(custom.modes.auto.defaultModel, null)
+
+    const secretLike = detectCapabilities({ ...base, env: { OPENCR_MODEL: 'sk-1234567890abcdefghij', OPENCR_BASE_URL: 'http://127.0.0.1:1/v1' } })
+    assert.equal(secretLike.modes.auto.defaultModel, null)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('review API forwards the validated model id only and rejects keys or malformed values', async () => {
+  const seenModels: Array<string | undefined> = []
+  const mockFetch: typeof fetch = async input => {
+    const url = String(input)
+    if (url.endsWith('/commits/' + encodeURIComponent('opencr/demo-base-91f022f'))) return Response.json({ sha: SHA_BASE })
+    if (url.endsWith('/commits/' + encodeURIComponent('opencr/demo-head-07ba5ae'))) return Response.json({ sha: SHA_HEAD })
+    if (url.endsWith(`/compare/${SHA_BASE}...${SHA_HEAD}`)) {
+      return Response.json({
+        base_commit: { sha: SHA_BASE },
+        merge_base_commit: { sha: SHA_BASE },
+        total_commits: 1,
+        files: [{ filename: 'a.ts' }]
+      })
+    }
+    throw new Error('unexpected url: ' + url)
+  }
+
+  const { baseUrl, close } = await startTestServer({
+    env: { OPENCR_BASE_URL: 'http://127.0.0.1:1234/v1', OPENCR_MODEL: 'local-model' },
+    probeCodexBinary: () => false,
+    fetchFn: mockFetch,
+    runReview: async params => {
+      seenModels.push(params.model)
+      return {
+        exitCode: 0,
+        report: {
+          status: 'no_findings',
+          taskId: 't',
+          mode: 'automatic',
+          model: params.model ?? 'local-model',
+          source: { repo: params.repo, base: params.baseSha, head: params.headSha, mergeBase: params.baseSha, commits: 1 },
+          focus: '默认',
+          stats: { files: 1, additions: 1, deletions: 0, included: 1, patchBytes: 10 },
+          reviewed: ['a.ts'],
+          warnings: [],
+          findings: []
+        }
+      }
+    }
+  })
+
+  const post = (body: Record<string, unknown>) =>
+    fetch(baseUrl + '/api/review', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+      body: JSON.stringify({
+        repo: 'u7-u7/next-chapter',
+        base: 'opencr/demo-base-91f022f',
+        head: 'opencr/demo-head-07ba5ae',
+        mode: 'auto',
+        ...body
+      })
+    })
+
+  try {
+    const cfg = await (await fetch(baseUrl + '/api/config')).json()
+    assert.equal(cfg.modes.auto.defaultModel, 'local-model')
+    assert.equal(cfg.limits.maxModelIdLength, 128)
+
+    const home = await (await fetch(baseUrl + '/')).text()
+    assert.ok(home.includes('settings-dialog'))
+    assert.ok(!home.includes('focus-input') && !home.includes('budget-input'))
+
+    assert.equal((await post({})).status, 200)
+    assert.equal((await post({ model: '' })).status, 200)
+    assert.equal((await post({ model: 'vendor/model-name:v2' })).status, 200)
+    assert.deepEqual(seenModels, [undefined, undefined, 'vendor/model-name:v2'])
+
+    for (const model of ['sk-1234567890abcdefghij', 'bad model', 'x'.repeat(129), 7, 'a//b']) {
+      const res = await post({ model })
+      assert.equal(res.status, 400, String(model))
+    }
+    assert.equal((await post({ apiKey: 'nope', model: 'ok-model' })).status, 400)
+    assert.equal((await post({ baseUrl: 'http://evil.example' })).status, 400)
+    assert.equal(seenModels.length, 3)
+  } finally {
+    await close()
   }
 })

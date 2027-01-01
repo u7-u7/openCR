@@ -18,14 +18,15 @@ node web/server.ts
   ```sh
   OPENCR_GITHUB_TOKEN="$(gh auth token --hostname github.com)" node web/server.ts
   ```
-- **Codex CLI 模式（默认优先）**：需要仓库根目录 `src/cli.ts` 已包含 `codex` 子命令，且服务端 `PATH` 中已安装并登录 `codex` CLI。无需填写 API Key。
-- **API Key 模式（OpenAI 兼容端点）**：在服务端配置以下环境变量后自动启用（浏览器不提供密钥输入框，也不接受前端传入端点或密钥）：
+- **Codex CLI 模式（默认优先）**：需要仓库根目录 `src/cli.ts` 已包含 `codex` 子命令，且服务端 `PATH` 中已安装并登录 `codex` CLI。无需填写 API Key。默认模型取 `OPENCR_CODEX_MODEL`，未设置时使用 `src/codex.ts` 内置默认值。
+- **API 模式（模型服务端点）**：可写入 `.env`（见 `.env.example`）并用 `node --env-file=.env web/server.ts` 启动，也可直接在启动环境中设置（浏览器不提供密钥输入框，也不接受前端传入端点或密钥）：
   ```sh
   OPENCR_BASE_URL="http://127.0.0.1:1234/v1" \
   OPENCR_MODEL="your-model-name" \
   OPENCR_API_KEY="optional-key" \
   node web/server.ts
   ```
+  `OPENCR_MODEL` 是 API 模式的默认模型。
 - **监听端口 / 回环地址**：
   - `OPENCR_WEB_PORT`：默认 `4173`
   - `OPENCR_WEB_HOST`：默认 `127.0.0.1`，仅允许本机回环地址（`127.0.0.1`、`localhost`、`::1`），拒绝绑定公网或局域网网卡。
@@ -33,9 +34,12 @@ node web/server.ts
 ## 功能概览
 
 1. **仓库自动识别与真实分支拉取**：输入 `https://github.com/owner/repo`（含 `.git` 或尾斜杠）或 `owner/repo`，自动拉取仓库元信息与真实分支列表；支持分页加载、关键词搜索、含斜杠分支名（如 `opencr/demo-head-07ba5ae`）、精确分支查找、切库清空状态及防旧响应覆盖。
-2. **默认基准与比较方向**：默认以仓库 `default_branch` 作为基准分支，常规场景仅需选择待审分支；页面显式展示 `基准 → 待审` 比较方向，可在「高级选项」中切换基准分支、审查重点与补丁预算。
+2. **默认基准与比较方向**：默认以仓库 `default_branch` 作为基准分支，常规场景仅需选择待审分支；页面显式展示 `基准 → 待审` 比较方向，可直接切换基准分支。网页不提供审查重点与补丁预算入口，沿用 CLI 内部默认预算。
 3. **无增量零消耗预检**：相同分支、相同提交 SHA 或 GitHub compare 无增量提交/文件差异时直接拦截，不调用模型。
 4. **明确触发与完整状态展示**：仅点击「开始 CR」才触发审查，展示审查中、失败可重试、退出码 2 覆盖不完整（含全部警告）、无发现及发现列表（文件行号、新增/删除行、严重程度、依据与原因、影响、修复建议）。
+
+5. **模型设置**：右上角「模型设置」对话框可选 Codex CLI / API 模式（显示服务端真实可用状态与默认模型），并可填写可选的模型 ID，留空跟随服务端默认；「恢复默认」清除本地偏好。首次访问无需设置，按服务端可用配置自动选默认引擎。偏好（仅引擎与模型 ID，不含任何密钥）保存在当前浏览器 `localStorage`，保存、取消或恢复默认都不会触发审查；保存后引擎或模型发生变化会清除旧结果。已保存的引擎失效时页面会提示前往设置，不会自动改用另一家服务。
+   - 服务端按引擎严格校验模型 ID：Codex 仅允许 `字母数字._-`；API 另允许 `: / @ +`（如 `vendor/name:v1`）；最长 128 字符，并拒绝形似密钥的值。校验通过后通过 `--model` 传给 CLI。
 
 ## 安全边界
 
