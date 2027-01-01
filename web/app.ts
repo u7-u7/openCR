@@ -3,7 +3,10 @@ import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
+  createGhRunner,
   fetchBranchPage,
+  fetchPullFromUrl,
+  fetchPullRequest,
   fetchRepoWithBranches,
   parseRepoInput,
   preflightCompare,
@@ -11,14 +14,19 @@ import {
   UpstreamError,
   UserInputError,
   validateBranchRef,
-  type FetchLike
+  type FetchLike,
+  type GhRunner,
+  type PullInfo
 } from './github.ts'
 import {
   createCliRunner,
   detectCapabilities,
+  githubClient,
   MAX_MODEL_ID_LENGTH,
   ReviewExecutionError,
+  STALE_PR_MESSAGE,
   type ReviewMode,
+  type ReviewReport,
   type ReviewRunParams,
   type ReviewRunResult,
   type ServerCapabilities,
@@ -49,7 +57,8 @@ const STATIC_FILES: Record<string, { file: string; contentType: string }> = {
   '/': { file: 'index.html', contentType: 'text/html; charset=utf-8' },
   '/index.html': { file: 'index.html', contentType: 'text/html; charset=utf-8' },
   '/styles.css': { file: 'styles.css', contentType: 'text/css; charset=utf-8' },
-  '/app.js': { file: 'app.js', contentType: 'text/javascript; charset=utf-8' }
+  '/app.js': { file: 'app.js', contentType: 'text/javascript; charset=utf-8' },
+  '/pr.js': { file: 'pr.js', contentType: 'text/javascript; charset=utf-8' }
 }
 
 export type AppOptions = {
@@ -58,6 +67,7 @@ export type AppOptions = {
   nodePath?: string
   env?: NodeJS.ProcessEnv
   fetchFn?: FetchLike
+  ghRun?: GhRunner
   probeCodexBinary?: (env: NodeJS.ProcessEnv) => boolean
   runReview?: (params: ReviewRunParams) => Promise<ReviewRunResult>
   maxConcurrent?: number
@@ -168,12 +178,44 @@ async function readJsonBody(req: IncomingMessage, maxBytes: number): Promise<Rec
   }
 }
 
+function expectSha(raw: unknown, label: string): string {
+  if (typeof raw !== 'string' || !/^[0-9a-f]{40}$/i.test(raw)) throw new UserInputError(`${label}必须是完整的 40 位提交 SHA`)
+  return raw.toLowerCase()
+}
+
+// 报告必须属于所选 PR 的固定提交；文件数与 GitHub 元数据不符时不能当作完整通过。
+function checkPullReport(result: ReviewRunResult, pull: PullInfo): { exitCode: 0 | 2; report: ReviewReport } {
+  const { source, stats } = result.report
+  if (
+    source.repo.toLowerCase() !== pull.repo.toLowerCase() ||
+    source.pr !== pull.number ||
+    source.base !== pull.base.sha ||
+    source.head !== pull.head.sha
+  ) {
+    throw new ReviewExecutionError('审查期间 PR 已更新，或报告与所选 PR 不一致，请刷新后重试', 409)
+  }
+  let report = result.report
+  if (source.expectedFiles !== pull.changedFiles || stats.files !== pull.changedFiles) {
+    report = {
+      ...report,
+      status: 'incomplete',
+      warnings: [...report.warnings, `报告文件数（${stats.files}）与 GitHub PR 元数据（${pull.changedFiles}）不一致，覆盖可能不完整`]
+    }
+  }
+  return { exitCode: report.status === 'incomplete' ? 2 : 0, report }
+}
+
 export function createOpenCRWebServer(options: AppOptions = {}) {
   const repoRoot = options.repoRoot ?? DEFAULT_REPO_ROOT
   const env = options.env ?? process.env
   const maxConcurrent = Math.max(1, options.maxConcurrent ?? DEFAULT_MAX_CONCURRENT)
   const maxBodyBytes = options.maxBodyBytes ?? MAX_REQUEST_BODY_BYTES
-  const githubToken = env.OPENCR_GITHUB_TOKEN?.trim() || undefined
+  const rawClient = env.OPENCR_GITHUB_CLIENT?.trim() || 'api'
+  if (rawClient !== 'api' && rawClient !== 'gh') {
+    throw new Error('OPENCR_GITHUB_CLIENT 仅支持 api 或 gh')
+  }
+  const client = githubClient(env)
+  const githubToken = client === 'api' ? env.OPENCR_GITHUB_TOKEN?.trim() || undefined : undefined
 
   const staticCache = new Map<string, { contentType: string; bytes: Buffer }>()
   for (const [route, meta] of Object.entries(STATIC_FILES)) {
@@ -212,7 +254,10 @@ export function createOpenCRWebServer(options: AppOptions = {}) {
   const githubOptions = {
     token: githubToken,
     fetchFn: options.fetchFn,
-    timeoutMs: options.githubTimeoutMs
+    timeoutMs: options.githubTimeoutMs,
+    client,
+    ghRun: client === 'gh' ? (options.ghRun ?? createGhRunner(env)) : undefined,
+    publicRepos: new Map<string, number>()
   }
 
   const server: Server = createServer(async (req, res) => {
@@ -287,6 +332,11 @@ export function createOpenCRWebServer(options: AppOptions = {}) {
         return
       }
 
+      if (method === 'GET' && url.pathname === '/api/pr') {
+        sendJson(res, 200, await fetchPullFromUrl(url.searchParams.get('url') ?? '', githubOptions))
+        return
+      }
+
       if (method === 'GET' && url.pathname === '/api/branches') {
         const rawRepo = url.searchParams.get('repo') ?? ''
         const pageParam = url.searchParams.get('page') ?? ''
@@ -308,7 +358,7 @@ export function createOpenCRWebServer(options: AppOptions = {}) {
 
       if (method === 'POST' && url.pathname === '/api/review') {
         const body = await readJsonBody(req, maxBodyBytes)
-        const allowedKeys = new Set(['repo', 'base', 'head', 'mode', 'model', 'focus', 'budget'])
+        const allowedKeys = new Set(['repo', 'base', 'head', 'mode', 'model', 'focus', 'budget', 'pr', 'baseSha', 'headSha'])
         for (const key of Object.keys(body)) {
           if (!allowedKeys.has(key)) {
             throw new UserInputError(`不允许提交未声明的参数：${key}`)
@@ -316,8 +366,25 @@ export function createOpenCRWebServer(options: AppOptions = {}) {
         }
 
         const repo = parseRepoInput(body.repo)
-        const base = validateBranchRef(body.base, '基准分支')
-        const head = validateBranchRef(body.head, '待审分支')
+        const isPr = body.pr !== undefined
+        let pr: { number: number; baseSha: string; headSha: string } | null = null
+        let base = ''
+        let head = ''
+        if (isPr) {
+          if (body.base !== undefined || body.head !== undefined) {
+            throw new UserInputError('PR 审查不能同时指定基准/待审分支')
+          }
+          if (typeof body.pr !== 'number' || !Number.isSafeInteger(body.pr) || body.pr < 1) {
+            throw new UserInputError('PR 编号无效')
+          }
+          pr = { number: body.pr, baseSha: expectSha(body.baseSha, '基准提交'), headSha: expectSha(body.headSha, '待审提交') }
+        } else {
+          if (body.baseSha !== undefined || body.headSha !== undefined) {
+            throw new UserInputError('baseSha/headSha 仅可用于 PR 审查')
+          }
+          base = validateBranchRef(body.base, '基准分支')
+          head = validateBranchRef(body.head, '待审分支')
+        }
 
         const capabilities = getCapabilities()
         const rawMode = body.mode ?? capabilities.defaultMode
@@ -347,7 +414,7 @@ export function createOpenCRWebServer(options: AppOptions = {}) {
         }
 
         // Fast zero-cost guard: identical branch name never touches GitHub or model.
-        if (base === head) {
+        if (!pr && base === head) {
           sendJson(res, 200, {
             status: 'no_diff',
             reason: 'same_branch',
@@ -372,6 +439,58 @@ export function createOpenCRWebServer(options: AppOptions = {}) {
 
         activeReviews += 1
         try {
+          if (pr) {
+            const pull = await fetchPullRequest(repo, pr.number, githubOptions)
+            if (pull.base.sha !== pr.baseSha || pull.head.sha !== pr.headSha) {
+              sendJson(res, 409, {
+                status: 'stale',
+                message: '该 PR 在读取后已有更新（提交或基准变化），请刷新 PR 信息后再开始审查，未调用模型',
+                pr: pull
+              })
+              return
+            }
+            if (pull.commits === 0 || pull.changedFiles === 0) {
+              sendJson(res, 200, {
+                status: 'no_diff',
+                reason: 'no_diff',
+                message: '该 PR 没有提交或文件改动，未调用模型',
+                pr: pull,
+                baseSha: pull.base.sha,
+                headSha: pull.head.sha,
+                commits: pull.commits,
+                files: pull.changedFiles
+              })
+              return
+            }
+            let result: ReviewRunResult
+            try {
+              // CLI 重新取回 PR 后必须仍是用户确认的这两个 SHA，否则在调用模型前失败。
+              result = await runReviewFn({
+                mode,
+                repo,
+                pr: pull.number,
+                baseSha: pr.baseSha,
+                headSha: pr.headSha,
+                focus,
+                budget,
+                model
+              })
+            } catch (error) {
+              if (error instanceof ReviewExecutionError && error.statusCode === 409 && error.message.startsWith(STALE_PR_MESSAGE)) {
+                sendJson(res, 409, {
+                  status: 'stale',
+                  message: '该 PR 在读取后已有更新（提交或基准变化），请刷新 PR 信息后再开始审查，未调用模型',
+                  pr: pull
+                })
+                return
+              }
+              throw error
+            }
+            const checked = checkPullReport(result, pull)
+            sendJson(res, 200, { status: checked.report.status, exitCode: checked.exitCode, pr: pull, report: checked.report })
+            return
+          }
+
           const preflight = await preflightCompare(repo, base, head, githubOptions)
           if (!preflight.runnable) {
             sendJson(res, 200, {

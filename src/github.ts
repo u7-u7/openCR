@@ -43,7 +43,10 @@ function ghGet(endpoint: string) {
   }
 }
 
-export async function github(input: Target, token?: string, client = 'api') {
+// 固定 PR 审查：拿到 PR 的两个 SHA 后立即核对，漂移时不再请求 compare，也不会走到模型。
+export const stalePr = 'PR 在读取后已更新（提交或基准变化），请刷新 PR 信息后重试，未调用模型'
+
+export async function github(input: Target, token?: string, client = 'api', expect?: { base: string; head: string }) {
   check(client === 'api' || client === 'gh', 'OPENCR_GITHUB_CLIENT 仅支持 api 或 gh')
   if (client === 'gh') {
     input = target('pr' in input ? { repo: input.repo, pr: String(input.pr) } : input)
@@ -66,6 +69,7 @@ export async function github(input: Target, token?: string, client = 'api') {
     check(Number.isSafeInteger(pull?.changed_files) && pull.changed_files >= 0, '缺少 PR 文件总数')
     base = sha(pull.base?.sha)
     head = sha(pull.head?.sha)
+    check(!expect || (base === expect.base.toLowerCase() && head === expect.head.toLowerCase()), stalePr)
     meta = { pr: input.pr, expectedFiles: pull.changed_files }
   } else {
     ;[base, head] = await Promise.all([resolve(input.base), resolve(input.head)])

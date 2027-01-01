@@ -207,3 +207,39 @@ test('explicit gh export checks public identity before GETs and task replay reje
   assert.equal(conflict.status, 1)
   assert.match(conflict.stderr, /--task/)
 })
+
+test('pinned PR SHAs are checked after the last fetch and before any model call', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'opencr-pin-'))
+  t.after(() => rmSync(dir, { force: true, recursive: true }))
+  writeFileSync(join(dir, 'package.json'), '{"type":"commonjs"}')
+  writeFileSync(join(dir, 'codex'), `#!/usr/bin/env node\nrequire('node:fs').writeFileSync(${JSON.stringify(join(dir, 'called'))}, 'x')\nprocess.exit(9)\n`, { mode: 0o700 })
+  const run = (command: string, ...args: string[]) => spawnSync(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(mock),
+    'src/cli.ts', command, '--repo', 'user/demo', ...args, ...(command === 'export' ? [] : ['--format', 'json'])], {
+    encoding: 'utf8', env: { PATH: dir + delimiter + process.env.PATH, TMPDIR: dir }
+  })
+  const moved = 'c'.repeat(40)
+
+  // The PR now reports head `b…`; the user confirmed `c…`: drift is refused before Codex starts.
+  const drift = run('codex', '--pr', '3', '--expect-base', base, '--expect-head', moved)
+  assert.equal(drift.status, 1)
+  assert.equal(drift.stdout, '')
+  assert.match(JSON.parse(drift.stderr).message, /PR 在读取后已更新.*未调用模型/)
+  assert.equal(readdirSync(dir).includes('called'), false)
+  assert.equal(run('export', '--pr', '3', '--expect-base', moved, '--expect-head', head).status, 1)
+
+  // A matching pair passes (case-insensitive); pairing and scope are enforced.
+  assert.equal(run('export', '--pr', '3', '--expect-base', base.toUpperCase(), '--expect-head', head).status, 0)
+  for (const bad of [
+    ['--pr', '3', '--expect-head', head],
+    ['--pr', '3', '--expect-base', base],
+    ['--pr', '3', '--expect-base', 'abc', '--expect-head', head],
+    ['--base', 'main', '--head', 'dev', '--expect-base', base, '--expect-head', head]
+  ]) {
+    const result = run('export', ...bad)
+    assert.equal(result.status, 1, bad.join(' '))
+    assert.match(result.stderr, /成对|40 位|--pr/)
+  }
+  const replay = spawnSync(process.execPath, ['src/cli.ts', 'codex', '--task', 'unused', '--expect-base', base, '--expect-head', head], { encoding: 'utf8' })
+  assert.equal(replay.status, 1)
+  assert.match(replay.stderr, /--task/)
+})

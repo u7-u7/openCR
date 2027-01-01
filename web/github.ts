@@ -1,3 +1,6 @@
+import { execFile } from 'node:child_process'
+import { parsePullUrl } from './public/pr.js'
+
 export type BranchItem = {
   name: string
   sha: string
@@ -188,17 +191,108 @@ export function parseNextPageFromLink(linkHeader: string | null, currentPage: nu
   return null
 }
 
-type GithubRequestOptions = {
+export type GhRunner = (args: string[]) => Promise<string>
+
+export type GithubRequestOptions = {
   token?: string
   fetchFn?: FetchLike
   timeoutMs?: number
   maxBytes?: number
   notFoundMessage?: string
+  // 服务端显式开关 OPENCR_GITHUB_CLIENT=gh 时只读公开仓库走本机 gh，浏览器无法指定。
+  client?: 'api' | 'gh'
+  ghRun?: GhRunner
+  // 已弃用：公开性不再缓存，保留字段只为兼容旧调用，传入也会被忽略。
+  publicRepos?: Map<string, number>
+}
+
+// gh 只允许这几类固定的 api.github.com GET 路径，参数始终以数组传入，不经过 shell。
+const GH_ENDPOINT =
+  /^repos\/([A-Za-z0-9._-]+\/[A-Za-z0-9._-]+)(?:\/(?:branches\?per_page=100&page=[1-9]\d{0,3}|commits\/[A-Za-z0-9._~%!'()*-]{1,400}|compare\/[0-9a-f]{40}\.\.\.[0-9a-f]{40}|pulls\/[1-9]\d{0,9}))?$/
+
+type GhFailure = Error & { code?: string | number; killed?: boolean; httpStatus?: number }
+
+// 只继承 HOME 与 PATH 让 gh 使用本机既有登录；不读取、不传递任何令牌环境变量。
+export function createGhRunner(env: NodeJS.ProcessEnv = process.env): GhRunner {
+  const ghEnv = {
+    HOME: env.HOME,
+    PATH: env.PATH,
+    GH_PROMPT_DISABLED: '1',
+    GH_NO_UPDATE_NOTIFIER: '1',
+    GH_NO_EXTENSION_UPDATE_NOTIFIER: '1'
+  }
+  return args =>
+    new Promise((resolve, reject) => {
+      const child = execFile(
+        'gh',
+        args,
+        { env: ghEnv, timeout: 120_000, killSignal: 'SIGKILL', maxBuffer: 16_000_000, encoding: 'utf8', windowsHide: true },
+        (error, stdout, stderr) => {
+          if (!error) return resolve(stdout)
+          const failure: GhFailure = Object.assign(new Error('gh failed'), {
+            code: (error as NodeJS.ErrnoException).code,
+            killed: error.killed,
+            httpStatus: Number(/HTTP (\d{3})/.exec(String(stderr))?.[1]) || undefined
+          })
+          reject(failure)
+        }
+      )
+      child.stdin?.end()
+    })
+}
+
+// `rootCheck` 只在本模块内部传递（不属于 options，调用方无法设置）：同一次 gh 获取里已发起的那次公开性根读取，
+// 供并行的首屏分支读取等待并共用；不缓存、不跨请求，每次新的获取都会重新读取。
+async function ghGetJson<T>(apiPath: string, options: GithubRequestOptions, rootCheck?: Promise<unknown>): Promise<{ data: T; link: string | null }> {
+  const endpoint = apiPath.slice(1)
+  const match = GH_ENDPOINT.exec(endpoint)
+  if (!match) throw new UpstreamError('非法的 GitHub API 路径', 500)
+  const repo = match[1]
+  const isRoot = endpoint === `repos/${repo}`
+  const run = options.ghRun ?? createGhRunner()
+
+  // 每次读取分支、提交、比较或 PR 前都独立确认仓库此刻仍是名称匹配的公开仓库，不跨请求信任旧结果：
+  // 仓库公开转私有后，同一服务里的下一次读取必须立即停止。
+  if (!isRoot) await (rootCheck ?? ghGetJson(`/repos/${repo}`, options))
+
+  let out: string
+  try {
+    out = await run(['api', '--hostname', 'github.com', '--method', 'GET', endpoint])
+  } catch (error) {
+    const failure = error as GhFailure
+    if (failure?.code === 'ENOENT') throw new UpstreamError('未找到本机 gh 命令，请安装并登录 gh，或取消 OPENCR_GITHUB_CLIENT=gh', 502)
+    if (failure?.killed) throw new UpstreamError('本机 gh 请求超时，请稍后重试', 504)
+    if (failure?.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') throw new UpstreamError('GitHub 响应体超出安全大小限制', 502)
+    if (failure?.httpStatus === 404) throw new UpstreamError(options.notFoundMessage ?? '未找到目标仓库、分支或 PR（gh 模式仅支持公开仓库）', 404)
+    if (failure?.httpStatus === 403 || failure?.httpStatus === 429) throw new UpstreamError('GitHub 拒绝了本机 gh 的请求或额度受限（HTTP ' + failure.httpStatus + '）', 403)
+    if (failure?.httpStatus === 401) throw new UpstreamError('本机 gh 登录已失效，请在服务端终端重新登录 gh', 502)
+    throw new UpstreamError('本机 gh 读取 GitHub 失败，请检查 gh 登录状态与网络', 502)
+  }
+
+  let data: T
+  try {
+    data = JSON.parse(out) as T
+  } catch {
+    throw new UpstreamError('GitHub 返回的数据格式无效', 502)
+  }
+  if (isRoot) {
+    const root = data as { private?: unknown; visibility?: unknown; full_name?: unknown } | null
+    if (
+      root?.private !== false ||
+      root.visibility !== 'public' ||
+      typeof root.full_name !== 'string' ||
+      root.full_name.toLowerCase() !== repo.toLowerCase()
+    ) {
+      throw new UpstreamError('gh 模式仅支持名称匹配的公开仓库', 403)
+    }
+  }
+  return { data, link: null }
 }
 
 async function githubGetJson<T>(
   apiPath: string,
-  options: GithubRequestOptions = {}
+  options: GithubRequestOptions = {},
+  rootCheck?: Promise<unknown>
 ): Promise<{ data: T; link: string | null }> {
   if (!apiPath.startsWith('/repos/')) {
     throw new UpstreamError('非法的 GitHub API 路径', 500)
@@ -207,6 +301,7 @@ async function githubGetJson<T>(
   if (fullUrl.origin !== GITHUB_API_ORIGIN) {
     throw new UpstreamError('GitHub API 域名校验失败', 500)
   }
+  if (options.client === 'gh') return ghGetJson<T>(apiPath, options, rootCheck)
 
   const fetchFn = options.fetchFn ?? fetch
   const timeoutMs = options.timeoutMs ?? 20_000
@@ -245,14 +340,14 @@ async function githubGetJson<T>(
         throw new UpstreamError(
           options.token
             ? 'GitHub API 请求额度已用尽，请稍后再试'
-            : 'GitHub API 匿名请求额度已用尽，请在服务端配置只读 OPENCR_GITHUB_TOKEN 后重试',
+            : 'GitHub API 匿名请求额度已用尽，请在服务端配置只读 OPENCR_GITHUB_TOKEN，或用 OPENCR_GITHUB_CLIENT=gh 启动后重试',
           429
         )
       }
       throw new UpstreamError(
         options.token
           ? '无权访问该 GitHub 仓库或触发接口限流（HTTP 403）'
-          : 'GitHub 拒绝访问或匿名额度受限（HTTP 403），可在服务端配置只读 OPENCR_GITHUB_TOKEN',
+          : 'GitHub 拒绝访问或匿名额度受限（HTTP 403），可在服务端配置只读 OPENCR_GITHUB_TOKEN，或用 OPENCR_GITHUB_CLIENT=gh 启动（仅公开仓库）',
         403
       )
     }
@@ -332,6 +427,15 @@ export async function fetchBranchPage(
   page: number,
   options: GithubRequestOptions = {}
 ): Promise<BranchPageResult> {
+  return branchPage(repo, page, options)
+}
+
+async function branchPage(
+  repo: string,
+  page: number,
+  options: GithubRequestOptions,
+  rootCheck?: Promise<unknown>
+): Promise<BranchPageResult> {
   const validRepo = parseRepoInput(repo)
   if (!Number.isSafeInteger(page) || page < 1 || page > 1000) {
     throw new UserInputError('分支页码无效')
@@ -341,10 +445,17 @@ export async function fetchBranchPage(
     {
       ...options,
       notFoundMessage: '未找到该仓库或无法读取分支列表'
-    }
+    },
+    rootCheck
   )
   const branches = parseBranchList(data)
-  const nextPage = parseNextPageFromLink(link, page)
+  // gh api 不返回 Link 头：满 100 条时按下一页继续，空页即结束。
+  const nextPage =
+    options.client === 'gh'
+      ? branches.length >= 100 && page < 1000
+        ? page + 1
+        : null
+      : parseNextPageFromLink(link, page)
   return {
     branches,
     pagination: {
@@ -362,13 +473,12 @@ export async function fetchRepoWithBranches(
   const validRepo = parseRepoInput(rawRepo)
   const autoMaxPages = Math.max(1, Math.min(options.autoMaxPages ?? 5, 10))
 
-  const [repoRes, firstPage] = await Promise.all([
-    githubGetJson<RawRepo>(`/repos/${validRepo}`, {
-      ...options,
-      notFoundMessage: '未找到该仓库，请检查地址是否正确（私有仓库需在服务端配置只读 OPENCR_GITHUB_TOKEN）'
-    }),
-    fetchBranchPage(validRepo, 1, options)
-  ])
+  // gh 模式下根读取同时是公开性校验：首屏分支页等待并共用这一次，不再另读一次根（API 模式仍然并行）。
+  const rootRead = githubGetJson<RawRepo>(`/repos/${validRepo}`, {
+    ...options,
+    notFoundMessage: '未找到该仓库，请检查地址是否正确（私有仓库需在服务端配置只读 OPENCR_GITHUB_TOKEN）'
+  })
+  const [repoRes, firstPage] = await Promise.all([rootRead, branchPage(validRepo, 1, options, rootRead)])
 
   const defaultBranch = validateBranchRef(repoRes.data?.default_branch, '仓库默认分支')
   const canonicalRepo =
@@ -511,4 +621,85 @@ export async function preflightCompare(
     commits,
     files
   }
+}
+
+export type PullInfo = {
+  repo: string
+  number: number
+  title: string
+  state: 'open' | 'closed' | 'merged'
+  draft: boolean
+  author: string
+  base: { ref: string; sha: string }
+  head: { ref: string; sha: string; repo: string | null; fork: boolean }
+  commits: number
+  changedFiles: number
+  additions: number
+  deletions: number
+}
+
+type RawPull = {
+  number?: unknown
+  title?: unknown
+  state?: unknown
+  merged?: unknown
+  draft?: unknown
+  user?: { login?: unknown } | null
+  base?: { ref?: unknown; sha?: unknown; repo?: { full_name?: unknown } | null } | null
+  head?: { ref?: unknown; sha?: unknown; repo?: { full_name?: unknown } | null } | null
+  commits?: unknown
+  changed_files?: unknown
+  additions?: unknown
+  deletions?: unknown
+}
+
+function count(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+    throw new UpstreamError('GitHub PR 元数据不完整', 502)
+  }
+  return value
+}
+
+// 只信任 GitHub 返回的 PR 元数据：编号、所属仓库必须与请求一致，两个 SHA 必须完整。
+export async function fetchPullRequest(rawRepo: string, number: number, options: GithubRequestOptions = {}): Promise<PullInfo> {
+  const repo = parseRepoInput(rawRepo)
+  if (!Number.isSafeInteger(number) || number < 1) throw new UserInputError('PR 编号无效')
+  const { data } = await githubGetJson<RawPull>(`/repos/${repo}/pulls/${number}`, {
+    ...options,
+    notFoundMessage: '未找到该 PR，请检查地址（私有仓库需在服务端配置只读 OPENCR_GITHUB_TOKEN）'
+  })
+  const baseRepo = typeof data?.base?.repo?.full_name === 'string' ? data.base.repo.full_name : ''
+  if (data?.number !== number || baseRepo.toLowerCase() !== repo.toLowerCase()) {
+    throw new UpstreamError('GitHub 返回的 PR 与请求不一致（仓库可能已重命名）', 502)
+  }
+  const headRepoName = typeof data.head?.repo?.full_name === 'string' ? parseRepoInput(data.head.repo.full_name) : null
+  const state = data.merged === true ? 'merged' : data.state === 'open' || data.state === 'closed' ? data.state : null
+  if (!state || typeof data.base?.ref !== 'string' || typeof data.head?.ref !== 'string') {
+    throw new UpstreamError('GitHub PR 元数据不完整', 502)
+  }
+  return {
+    repo: parseRepoInput(baseRepo),
+    number,
+    title: sanitizeDisplayText(data.title, 300).trim() || '（无标题）',
+    state,
+    draft: data.draft === true,
+    author: sanitizeDisplayText(data.user?.login, 80).trim() || '未知用户',
+    base: { ref: sanitizeDisplayText(data.base.ref, 255), sha: validateSha(data.base.sha, 'GitHub PR 缺少基准提交 SHA') },
+    head: {
+      ref: sanitizeDisplayText(data.head.ref, 255),
+      sha: validateSha(data.head.sha, 'GitHub PR 缺少待审提交 SHA'),
+      repo: headRepoName,
+      fork: headRepoName?.toLowerCase() !== repo.toLowerCase()
+    },
+    commits: count(data.commits),
+    changedFiles: count(data.changed_files),
+    additions: count(data.additions),
+    deletions: count(data.deletions)
+  }
+}
+
+export async function fetchPullFromUrl(rawUrl: unknown, options: GithubRequestOptions = {}): Promise<PullInfo> {
+  const pull = parsePullUrl(rawUrl)
+  if (!pull) throw new UserInputError('请输入有效的 PR 地址，如 https://github.com/owner/repo/pull/123')
+  return fetchPullRequest(pull.repo, pull.number, options)
 }

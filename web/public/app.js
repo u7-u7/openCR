@@ -1,3 +1,5 @@
+import { MAX_REPORT_BYTES, findingUrl, parsePullUrl, pullUrl, validateReport } from '/pr.js'
+
 const SVG_NS = 'http://www.w3.org/2000/svg'
 const THEME_STORAGE_KEY = 'opencr-workbench-theme'
 const SAMPLE_REPO = 'u7-u7/next-chapter'
@@ -20,6 +22,8 @@ const state = {
 
   repoInputRaw: '',
   repo: null, // { repo, defaultBranch, isPrivate, description, branches, pagination }
+  pr: null, // PR 模式：服务端读取的可信 PR 元数据（与 repo 互斥）
+  prStale: false, // 审查前服务端发现 PR 已更新，需要刷新
   repoLoading: false,
   repoLoadingTarget: '',
   repoError: null,
@@ -43,6 +47,7 @@ const state = {
   reviewRequestSeq: 0,
   reviewTimerId: null,
   reviewStartedAt: 0,
+  localReport: null, // 只读本地报告查看态：{ report, exitCode } 或 { error }；与新建任务互不影响
   reviewResult: null, // { kind: 'loading' | 'no_diff' | 'error' | 'report', ... }
   severityFilter: 'all',
   findingQuery: ''
@@ -77,6 +82,12 @@ const el = {
   compareBaseDefault: document.getElementById('compare-base-default'),
   resetBaseBtn: document.getElementById('reset-base-btn'),
   swapBranchesBtn: document.getElementById('swap-branches-btn'),
+  branchStage: document.getElementById('branch-stage'),
+  prStage: document.getElementById('pr-stage'),
+  prCard: document.getElementById('pr-card'),
+  workbench: document.getElementById('workbench'),
+  openReportBtn: document.getElementById('open-report-btn'),
+  reportFile: document.getElementById('report-file'),
   branchCountHint: document.getElementById('branch-count-hint'),
   preflightBanner: document.getElementById('preflight-banner'),
 
@@ -235,6 +246,20 @@ function makeFileIcon(size = 13) {
     ],
     size
   )
+}
+
+// 外链只接受 pr.js 生成的固定 github.com 地址，且始终新窗口、无 referrer。
+function makeExtLink(href, label, className, icon = true) {
+  const link = document.createElement('a')
+  if (className) link.className = className
+  if (typeof href === 'string' && href.startsWith('https://github.com/')) {
+    link.href = href
+    link.target = '_blank'
+    link.rel = 'noopener noreferrer'
+  }
+  link.appendChild(createNode('span', '', label))
+  if (icon) link.appendChild(makeExternalIcon(12))
+  return link
 }
 
 function shortSha(sha) {
@@ -425,6 +450,24 @@ function normalizeRepoCandidate(raw) {
     return `${owner}/${repo}`
   }
   return null
+}
+
+// 地址栏同时接受仓库地址与 PR 地址；key 用于判断“已加载/加载中”是否仍对应当前输入。
+function parseInput(raw) {
+  const pull = parsePullUrl(raw)
+  if (pull) return { kind: 'pr', repo: pull.repo, number: pull.number, key: `${pull.repo}#${pull.number}`.toLowerCase() }
+  const repo = normalizeRepoCandidate(raw)
+  return repo ? { kind: 'repo', repo, key: repo.toLowerCase() } : null
+}
+
+function loadedKey() {
+  if (state.repo) return state.repo.repo.toLowerCase()
+  if (state.pr) return `${state.pr.repo}#${state.pr.number}`.toLowerCase()
+  return null
+}
+
+function hasLoaded() {
+  return Boolean(state.repo || state.pr)
 }
 
 function getBranchByName(name) {
@@ -769,7 +812,7 @@ async function fetchJson(url, options = {}) {
   }
   if (!res.ok) {
     const message = typeof payload?.message === 'string' ? payload.message : `请求失败（HTTP ${res.status}）`
-    throw new Error(message)
+    throw Object.assign(new Error(message), { status: res.status, payload })
   }
   return payload
 }
@@ -813,6 +856,8 @@ function abortPendingRepoLoad() {
 
 function resetRepoState() {
   state.repo = null
+  state.pr = null
+  state.prStale = false
   state.repoError = null
   state.baseBranch = ''
   state.headBranch = ''
@@ -824,23 +869,18 @@ function resetRepoState() {
 }
 
 async function loadRepository(rawInput, force = false) {
-  const trimmed = rawInput.trim()
-  const candidate = normalizeRepoCandidate(trimmed)
-  if (!candidate) {
+  const input = parseInput(rawInput.trim())
+  if (!input) {
     if (force) {
       abortPendingRepoLoad()
       resetRepoState()
-      state.repoError = '请输入有效的 GitHub 仓库地址（https://github.com/owner/repo 或 owner/repo）'
+      state.repoError = '请输入有效的 GitHub 仓库地址或 PR 地址（owner/repo、https://github.com/owner/repo 或 …/pull/123）'
       renderUI()
     }
     return
   }
 
-  if (
-    !force &&
-    ((state.repo && state.repo.repo.toLowerCase() === candidate.toLowerCase() && !state.repoError) ||
-      (state.repoLoading && state.repoLoadingTarget.toLowerCase() === candidate.toLowerCase()))
-  ) {
+  if (!force && ((hasLoaded() && loadedKey() === input.key && !state.repoError) || (state.repoLoading && state.repoLoadingTarget === input.key))) {
     return
   }
 
@@ -851,21 +891,27 @@ async function loadRepository(rawInput, force = false) {
 
   resetRepoState()
   state.repoLoading = true
-  state.repoLoadingTarget = candidate
+  state.repoLoadingTarget = input.key
   renderUI()
 
   try {
-    const data = await fetchJson(`/api/repo?repo=${encodeURIComponent(candidate)}`, {
-      signal: controller.signal
-    })
+    const url =
+      input.kind === 'pr'
+        ? `/api/pr?url=${encodeURIComponent(`https://github.com/${input.repo}/pull/${input.number}`)}`
+        : `/api/repo?repo=${encodeURIComponent(input.repo)}`
+    const data = await fetchJson(url, { signal: controller.signal })
     if (reqSeq !== state.repoRequestSeq) return
+    if (input.kind === 'pr' && (data?.number !== input.number || String(data?.repo).toLowerCase() !== input.repo.toLowerCase())) {
+      throw new Error('服务端返回的 PR 与输入不一致，已丢弃')
+    }
 
     state.repoAbort = null
-    state.repo = data
+    if (input.kind === 'pr') state.pr = data
+    else state.repo = data
     state.repoLoading = false
     state.repoLoadingTarget = ''
     state.repoError = null
-    state.baseBranch = data.defaultBranch ?? ''
+    state.baseBranch = input.kind === 'repo' ? (data.defaultBranch ?? '') : ''
     state.headBranch = ''
     headCombobox.syncInputToSelected()
     baseCombobox.syncInputToSelected()
@@ -875,7 +921,7 @@ async function loadRepository(rawInput, force = false) {
     state.repoAbort = null
     state.repoLoading = false
     state.repoLoadingTarget = ''
-    state.repoError = error instanceof Error ? error.message : '读取仓库失败，请稍后重试'
+    state.repoError = error instanceof Error ? error.message : '读取失败，请稍后重试'
     renderUI()
   }
 }
@@ -995,18 +1041,22 @@ async function lookupExactBranch(refName, onFound, role) {
 }
 
 async function triggerReview() {
-  if (!state.repo || !state.baseBranch || !state.headBranch || state.reviewing || state.lookupBusy) return
-  if (getClientPreflightIssue()) return
+  if (state.localReport || state.reviewing || state.repoLoading || state.lookupBusy) return
+  const pr = state.pr
+  if (pr ? state.prStale : !state.repo || !state.baseBranch || !state.headBranch || getClientPreflightIssue()) return
   const mode = currentMode()
   if (!modeStatus(mode)?.available) return
 
   const reqSeq = ++state.reviewRequestSeq
-  const repoName = state.repo.repo
-  const base = state.baseBranch
-  const head = state.headBranch
+  const repoName = pr ? pr.repo : state.repo.repo
+  const base = pr ? pr.base.ref : state.baseBranch
+  const head = pr ? pr.head.ref : state.headBranch
   const model = currentModel(mode)
 
-  const payload = { repo: repoName, base, head, mode }
+  // PR 按编号与已读取的两个固定 SHA 提交；服务端会重新核对，变化时拒绝并要求刷新。
+  const payload = pr
+    ? { repo: repoName, pr: pr.number, baseSha: pr.base.sha, headSha: pr.head.sha, mode }
+    : { repo: repoName, base, head, mode }
   if (model) payload.model = model
 
   state.reviewing = true
@@ -1018,7 +1068,8 @@ async function triggerReview() {
     repo: repoName,
     base,
     head,
-    mode
+    mode,
+    pr
   }
   stopReviewTimer()
   state.reviewTimerId = setInterval(() => {
@@ -1048,7 +1099,8 @@ async function triggerReview() {
         head: data.headRef ?? head,
         baseSha: data.baseSha ?? '',
         headSha: data.headSha ?? '',
-        message: data.message ?? '无增量变更，未调用模型'
+        message: data.message ?? '无增量变更，未调用模型',
+        pr
       }
     } else if (data.report) {
       state.reviewResult = {
@@ -1056,7 +1108,8 @@ async function triggerReview() {
         exitCode: data.exitCode ?? 0,
         baseRef: data.baseRef ?? base,
         headRef: data.headRef ?? head,
-        report: data.report
+        report: data.report,
+        pr
       }
     } else {
       state.reviewResult = {
@@ -1066,9 +1119,14 @@ async function triggerReview() {
     }
   } catch (error) {
     if (reqSeq !== state.reviewRequestSeq) return
-    state.reviewResult = {
-      kind: 'error',
-      message: error instanceof Error ? error.message : '代码审查失败，请重试'
+    if (pr && error?.status === 409 && error.payload?.status === 'stale') {
+      state.prStale = true
+      state.reviewResult = null
+    } else {
+      state.reviewResult = {
+        kind: 'error',
+        message: error instanceof Error ? error.message : '代码审查失败，请重试'
+      }
     }
   } finally {
     if (reqSeq === state.reviewRequestSeq) {
@@ -1079,6 +1137,38 @@ async function triggerReview() {
   }
 }
 
+// 打开本地 openCR JSON 报告：只在浏览器内读取与校验，不上传、不保存、不调用模型。
+async function openReportFile(file) {
+  if (!file || state.reviewing) return
+  let outcome
+  if (file.size > MAX_REPORT_BYTES) {
+    outcome = { ok: false, message: `文件超过 ${formatBytes(MAX_REPORT_BYTES)}，不是 openCR 报告` }
+  } else {
+    try {
+      const text = new TextDecoder('utf-8', { fatal: true }).decode(await file.arrayBuffer())
+      outcome = validateReport(JSON.parse(text))
+    } catch {
+      outcome = { ok: false, message: '文件不是有效的 UTF-8 JSON' }
+    }
+  }
+  // 进入独立只读查看态：新建表单被隐藏，已有的仓库/PR 输入与结果原样保留。
+  state.severityFilter = 'all'
+  state.findingQuery = ''
+  state.localReport = outcome.ok
+    ? { report: outcome.report, exitCode: outcome.report.status === 'incomplete' ? 2 : 0 }
+    : { error: outcome.message }
+  renderUI()
+  window.scrollTo(0, 0)
+}
+
+function closeLocalReport() {
+  state.localReport = null
+  state.severityFilter = 'all'
+  state.findingQuery = ''
+  renderUI()
+  window.scrollTo(0, 0)
+}
+
 // Render: Environment Popover
 function renderHeader() {
   const cfg = state.config
@@ -1086,11 +1176,14 @@ function renderHeader() {
 
   const anyReady = Boolean(cfg.modes?.codex?.available || cfg.modes?.auto?.available)
   el.envLedDot.className = 'led-dot ' + (anyReady ? 'is-ready' : 'is-warn')
-  el.envStatusLabel.textContent = cfg.github?.tokenConfigured ? 'GitHub 已授权' : 'GitHub 匿名'
+  const viaGh = cfg.github?.client === 'gh'
+  el.envStatusLabel.textContent = viaGh ? 'GitHub · gh' : cfg.github?.tokenConfigured ? 'GitHub 已授权' : 'GitHub 匿名'
 
-  el.envGithubDetail.textContent = cfg.github?.tokenConfigured
-    ? '已配置服务端只读令牌（高限额 / 支持私有库）'
-    : '匿名模式（60 次/小时，仅公开仓库）'
+  el.envGithubDetail.textContent = viaGh
+    ? '本机 gh 只读公开仓库与 PR（服务端显式开启，不读取令牌）'
+    : cfg.github?.tokenConfigured
+      ? '已配置服务端只读令牌（高限额 / 支持私有库）'
+      : '匿名模式（60 次/小时，仅公开仓库）'
   el.envCodexDetail.textContent = cfg.modes.codex.detail
   el.envAutoDetail.textContent = cfg.modes.auto.detail
 }
@@ -1104,16 +1197,24 @@ function renderRepoStatus() {
   const hasText = el.repoInput.value.trim().length > 0
   el.clearRepoBtn.hidden = !hasText || state.reviewing
   el.repoKbdHint.hidden = hasText || document.activeElement === el.repoInput
-  el.loadRepoBtnText.textContent = state.repoLoading ? '读取中…' : state.repo ? '刷新' : '读取分支'
+  const typed = parseInput(el.repoInput.value)
+  el.loadRepoBtnText.textContent = state.repoLoading
+    ? '读取中…'
+    : hasLoaded()
+      ? '刷新'
+      : typed?.kind === 'pr'
+        ? '读取 PR'
+        : '读取分支'
 
   if (state.repoLoading) {
     container.classList.add('is-loading')
     container.appendChild(createNode('span', 'spinner'))
-    container.appendChild(createNode('span', '', '正在向 GitHub 读取仓库与分支列表…'))
+    const loadingPr = state.repoLoadingTarget.includes('#')
+    container.appendChild(createNode('span', '', loadingPr ? '正在向 GitHub 读取 PR 信息…' : '正在向 GitHub 读取仓库与分支列表…'))
     return
   }
 
-  if (state.repoError && !state.repo) {
+  if (state.repoError && !hasLoaded()) {
     container.classList.add('is-error')
     container.appendChild(createNode('span', '', state.repoError))
     const retryBtn = createNode('button', 'text-action-btn', '重试')
@@ -1123,8 +1224,22 @@ function renderRepoStatus() {
     return
   }
 
+  if (state.pr) {
+    container.classList.add('is-loaded')
+    const group = createNode('span', 'repo-meta-group')
+    group.appendChild(createNode('span', 'repo-meta-item', 'PR 模式 · 无需选分支'))
+    const prHref = pullUrl(state.pr.repo, state.pr.number)
+    if (prHref) {
+      group.appendChild(createNode('span', 'repo-meta-sep', '·'))
+      group.appendChild(makeExtLink(prHref, 'GitHub', 'repo-ext-link'))
+    }
+    container.appendChild(group)
+    if (state.repoError) container.appendChild(createNode('span', 'repo-inline-err', state.repoError))
+    return
+  }
+
   if (!state.repo) {
-    container.appendChild(createNode('span', 'status-hint-text', '粘贴仓库地址自动读取分支'))
+    container.appendChild(createNode('span', 'status-hint-text', '粘贴仓库或 PR 地址自动读取'))
     container.appendChild(createNode('span', 'repo-meta-sep', '·'))
     const sampleBtn = createNode('button', 'sample-repo-btn mono-text', `试试 ${SAMPLE_REPO}`)
     sampleBtn.id = 'sample-repo-btn'
@@ -1149,14 +1264,7 @@ function renderRepoStatus() {
     : `${state.repo.branches.length} 个分支`
   metaGroup.appendChild(createNode('span', 'repo-meta-item', branchTotalText))
   metaGroup.appendChild(createNode('span', 'repo-meta-sep', '·'))
-  const extLink = document.createElement('a')
-  extLink.className = 'repo-ext-link'
-  extLink.href = `https://github.com/${state.repo.repo}`
-  extLink.target = '_blank'
-  extLink.rel = 'noopener noreferrer'
-  extLink.appendChild(createNode('span', '', 'GitHub'))
-  extLink.appendChild(makeExternalIcon(12))
-  metaGroup.appendChild(extLink)
+  metaGroup.appendChild(makeExtLink(`https://github.com/${state.repo.repo}`, 'GitHub', 'repo-ext-link'))
   container.appendChild(metaGroup)
 
   if (state.repo.description) {
@@ -1171,7 +1279,88 @@ function renderRepoStatus() {
 }
 
 // Render: Editorial Stage & Integrated Live Git Topology
+function renderPrCard() {
+  const pr = state.pr
+  const card = el.prCard
+  clearElement(card)
+  const STATE_LABEL = { open: '开放', closed: '已关闭', merged: '已合并' }
+
+  const top = createNode('div', 'pr-card-top')
+  top.appendChild(createNode('span', `pr-state is-${pr.state}`, STATE_LABEL[pr.state] ?? pr.state))
+  if (pr.draft) top.appendChild(createNode('span', 'pr-state is-draft', '草稿'))
+  const title = makeExtLink(pullUrl(pr.repo, pr.number), pr.title, 'pr-title', false)
+  top.appendChild(title)
+  card.appendChild(top)
+
+  const meta = createNode('div', 'pr-meta mono-text')
+  meta.appendChild(createNode('span', '', `${pr.repo} #${pr.number}`))
+  meta.appendChild(createNode('span', 'prov-sep', '·'))
+  meta.appendChild(createNode('span', '', `@${pr.author}`))
+  card.appendChild(meta)
+
+  const refs = createNode('div', 'pr-refs')
+  const baseRef = createNode('span', 'pr-ref is-base')
+  baseRef.appendChild(createNode('span', 'pr-ref-role', '基准'))
+  baseRef.appendChild(createNode('span', 'pr-ref-name mono-text', pr.base.ref))
+  baseRef.appendChild(createNode('span', 'pr-ref-sha mono-text', shortSha(pr.base.sha)))
+  const headRef = createNode('span', 'pr-ref is-head')
+  headRef.appendChild(createNode('span', 'pr-ref-role', '待审'))
+  headRef.appendChild(createNode('span', 'pr-ref-name mono-text', pr.head.ref))
+  headRef.appendChild(createNode('span', 'pr-ref-sha mono-text', shortSha(pr.head.sha)))
+  refs.appendChild(baseRef)
+  refs.appendChild(createNode('span', 'pr-ref-arrow', '←'))
+  refs.appendChild(headRef)
+  card.appendChild(refs)
+
+  const facts = createNode('div', 'pr-facts')
+  if (pr.head.fork) {
+    facts.appendChild(
+      createNode('span', 'pr-fork-tag', pr.head.repo ? `Fork 来源 ${pr.head.repo}` : 'Fork 来源（原仓库已删除）')
+    )
+  }
+  facts.appendChild(createNode('span', '', `${pr.changedFiles} 个文件`))
+  const diff = createNode('span', 'mono-text')
+  diff.appendChild(createNode('span', 'metric-add', `+${pr.additions}`))
+  diff.appendChild(createNode('span', '', ' / '))
+  diff.appendChild(createNode('span', 'metric-del', `-${pr.deletions}`))
+  facts.appendChild(diff)
+  facts.appendChild(createNode('span', '', `${pr.commits} 次提交`))
+  card.appendChild(facts)
+
+  if (state.prStale) {
+    const notice = createNode('div', 'preflight-strip pr-notice')
+    notice.appendChild(makeAlertIcon(15))
+    notice.appendChild(createNode('span', '', '该 PR 在读取后已有更新，未调用模型。请刷新 PR 信息后再开始审查。'))
+    const refresh = createNode('button', 'text-action-btn', '刷新')
+    refresh.type = 'button'
+    refresh.addEventListener('click', () => loadRepository(el.repoInput.value, true))
+    notice.appendChild(refresh)
+    card.appendChild(notice)
+  }
+}
+
 function renderCompareStage() {
+  const prMode = Boolean(state.pr)
+  el.branchStage.hidden = prMode
+  el.prStage.hidden = !prMode
+  if (prMode) {
+    const pr = state.pr
+    el.compareStage.dataset.graphState = state.reviewing ? 'reviewing' : 'ready'
+    el.topologyCaption.textContent = state.reviewing
+      ? '正在拉取 PR 补丁并执行只读代码审查…'
+      : `审查 PR #${pr.number} 相对其基准的全部改动${pr.head.fork ? '（来自 fork，按 PR 身份读取）' : ''}。`
+    el.topoBaseLabel.textContent = shortSha(pr.base.sha) || '基准'
+    el.topoHeadLabel.textContent = shortSha(pr.head.sha) || '待审'
+    el.topoScopeLabel.textContent = state.reviewing ? '审查中' : `PR #${pr.number}`
+    el.compareBaseDefault.hidden = true
+    el.resetBaseBtn.hidden = true
+    el.swapBranchesBtn.disabled = true
+    clearElement(el.preflightBanner)
+    el.preflightBanner.hidden = true
+    renderPrCard()
+    return
+  }
+
   const preflightIssue = getClientPreflightIssue()
   const baseObj = getBranchByName(state.baseBranch)
   const headObj = getBranchByName(state.headBranch)
@@ -1195,12 +1384,12 @@ function renderCompareStage() {
 
   // Dynamic, plain-language lead copy focused on what changes will be reviewed
   if (graphState === 'idle') {
-    el.topologyCaption.textContent = '分析待审分支相对基准分支的新增改动，不克隆也不写入仓库。'
+    el.topologyCaption.textContent = '粘贴仓库或 PR 地址，分析新增改动；不克隆也不写入仓库。'
     el.topoBaseLabel.textContent = '基准'
     el.topoHeadLabel.textContent = '待审改动'
     el.topoScopeLabel.textContent = '增量范围'
   } else if (graphState === 'loading') {
-    el.topologyCaption.textContent = '正在读取仓库与分支提交信息…'
+    el.topologyCaption.textContent = state.repoLoadingTarget.includes('#') ? '正在读取 PR 元数据与固定提交…' : '正在读取仓库与分支提交信息…'
     el.topoBaseLabel.textContent = '读取中'
     el.topoHeadLabel.textContent = '…'
     el.topoScopeLabel.textContent = '增量范围'
@@ -1284,15 +1473,10 @@ function renderControls() {
   el.enginePrefNote.hidden = !state.prefNotice
   el.enginePrefNote.textContent = state.prefNotice
 
-  const canSubmit =
-    Boolean(state.repo) &&
-    Boolean(state.baseBranch) &&
-    Boolean(state.headBranch) &&
-    !state.repoLoading &&
-    !state.reviewing &&
-    !state.lookupBusy &&
-    !getClientPreflightIssue() &&
-    available
+  const targetReady = state.pr
+    ? !state.prStale
+    : Boolean(state.repo) && Boolean(state.baseBranch) && Boolean(state.headBranch) && !getClientPreflightIssue()
+  const canSubmit = targetReady && !state.repoLoading && !state.reviewing && !state.lookupBusy && available
 
   el.startReviewBtn.disabled = !canSubmit
   el.startReviewSpinner.hidden = !state.reviewing
@@ -1309,7 +1493,7 @@ function getHighestSeverity(findings) {
 }
 
 // Render: Findings Filter Bar & List
-function renderFindingsListSection(container, findings) {
+function renderFindingsListSection(container, findings, source) {
   const counts = { high: 0, medium: 0, low: 0 }
   for (const f of findings) {
     if (f.severity in counts) counts[f.severity] += 1
@@ -1353,18 +1537,33 @@ function renderFindingsListSection(container, findings) {
   searchInput.setAttribute('aria-label', '按文件或关键词筛选问题')
   searchInput.addEventListener('input', () => {
     state.findingQuery = searchInput.value
-    updateFindingsItems(listEl, findings)
+    updateFindingsItems(listEl, findings, source)
   })
   searchWrap.appendChild(searchInput)
   toolbar.appendChild(searchWrap)
   container.appendChild(toolbar)
 
   const listEl = createNode('div', 'findings-list')
-  updateFindingsItems(listEl, findings)
+  updateFindingsItems(listEl, findings, source)
   container.appendChild(listEl)
 }
 
-function updateFindingsItems(listEl, findings) {
+// 新增行链接到固定 head SHA；旧侧路径无法可靠映射（可能重命名或已删除），因此不生成链接。
+function makeLocation(source, f) {
+  const loc = createNode('span', 'finding-loc')
+  const fileHref = findingUrl(source, f, false)
+  const lineHref = findingUrl(source, f, true)
+  if (fileHref && lineHref) {
+    loc.appendChild(makeExtLink(fileHref, f.file, 'loc-link', false))
+    loc.appendChild(createNode('span', 'loc-sep', ':'))
+    loc.appendChild(makeExtLink(lineHref, String(f.line), 'loc-link', false))
+  } else {
+    loc.textContent = `${f.file}:${f.line}`
+  }
+  return loc
+}
+
+function updateFindingsItems(listEl, findings, source) {
   clearElement(listEl)
   const q = state.findingQuery.trim().toLowerCase()
 
@@ -1399,10 +1598,10 @@ function updateFindingsItems(listEl, findings) {
     headLeft.appendChild(sevBadge)
 
     const locText = `${f.file}:${f.line}`
-    headLeft.appendChild(createNode('span', 'finding-loc', locText))
-    headLeft.appendChild(
-      createNode('span', `side-tag ${f.side === 'old' ? 'is-old' : 'is-new'}`, f.side === 'old' ? '删除行' : '新增行')
-    )
+    headLeft.appendChild(makeLocation(source, f))
+    const sideTag = createNode('span', `side-tag ${f.side === 'old' ? 'is-old' : 'is-new'}`, f.side === 'old' ? '删除行' : '新增行')
+    if (f.side === 'old') sideTag.title = '旧版本行号，无法可靠映射到固定链接'
+    headLeft.appendChild(sideTag)
     head.appendChild(headLeft)
 
     const copyBtn = createNode('button', 'copy-loc-btn')
@@ -1450,7 +1649,12 @@ function updateFindingsItems(listEl, findings) {
 // Render: Streamlined Results Workspace
 function renderResults() {
   const sec = el.resultSection
-  const res = state.reviewResult
+  const local = state.localReport
+  const res = local
+    ? local.error
+      ? { kind: 'error', title: '无法打开报告', message: local.error, local: true }
+      : { kind: 'report', imported: true, exitCode: local.exitCode, report: local.report }
+    : state.reviewResult
   clearElement(sec)
 
   el.workspaceRoot.dataset.hasResult = res ? 'true' : 'false'
@@ -1474,10 +1678,10 @@ function renderResults() {
     titleBlock.appendChild(iconBox)
 
     const textWrap = createNode('div')
-    textWrap.appendChild(createNode('h2', 'result-title', `正在审查 ${res.repo}`))
+    textWrap.appendChild(createNode('h2', 'result-title', res.pr ? `正在审查 ${res.repo} #${res.pr.number}` : `正在审查 ${res.repo}`))
     const modeLabel = state.config?.modes?.[res.mode]?.label ?? res.mode
     textWrap.appendChild(
-      createNode('p', 'result-subtitle mono-text', `${res.base} → ${res.head} · ${modeLabel}`)
+      createNode('p', 'result-subtitle mono-text', `${res.base} ${res.pr ? '←' : '→'} ${res.head} · ${modeLabel}`)
     )
     titleBlock.appendChild(textWrap)
     top.appendChild(titleBlock)
@@ -1509,9 +1713,9 @@ function renderResults() {
 
     const summaryRow = createNode('div', 'result-summary-row')
     const prov = createNode('div', 'summary-provenance mono-text')
-    prov.appendChild(createNode('span', '', res.repo))
+    prov.appendChild(createNode('span', '', res.pr ? `${res.repo} #${res.pr.number}` : res.repo))
     prov.appendChild(createNode('span', 'prov-sep', '·'))
-    prov.appendChild(createNode('span', '', `${res.base} → ${res.head}`))
+    prov.appendChild(createNode('span', '', res.pr ? `${res.base} ← ${res.head}` : `${res.base} → ${res.head}`))
     if (res.baseSha && res.headSha) {
       prov.appendChild(createNode('span', 'prov-sep', '·'))
       prov.appendChild(createNode('span', '', `${shortSha(res.baseSha)} → ${shortSha(res.headSha)}`))
@@ -1531,15 +1735,15 @@ function renderResults() {
     titleBlock.appendChild(iconBox)
 
     const textWrap = createNode('div')
-    textWrap.appendChild(createNode('h2', 'result-title', '审查未能完成'))
+    textWrap.appendChild(createNode('h2', 'result-title', res.title ?? '审查未能完成'))
     textWrap.appendChild(createNode('p', 'result-subtitle', res.message))
     titleBlock.appendChild(textWrap)
     top.appendChild(titleBlock)
 
     const actions = createNode('div', 'result-header-actions')
-    const retryBtn = createNode('button', 'btn-outline', '重试审查')
+    const retryBtn = createNode('button', 'btn-outline', res.local ? '返回新建审查' : '重试审查')
     retryBtn.type = 'button'
-    retryBtn.addEventListener('click', () => triggerReview())
+    retryBtn.addEventListener('click', () => (res.local ? closeLocalReport() : triggerReview()))
     actions.appendChild(retryBtn)
     top.appendChild(actions)
     header.appendChild(top)
@@ -1555,7 +1759,7 @@ function renderResults() {
 
   let headerTone = 'is-ok'
   let iconTone = 'is-ok'
-  let titleText = '审查通过 · 未发现问题'
+  let titleText = '本轮未发现问题'
   let subText = ''
   let iconNode = makeCheckIcon(16)
 
@@ -1591,6 +1795,9 @@ function renderResults() {
 
   const textWrap = createNode('div')
   textWrap.appendChild(createNode('h2', 'result-title', titleText))
+  if (res.imported) {
+    subText = `${subText ? subText + ' ' : ''}仅在浏览器内核对格式与一致性，不能证明报告出自 openCR。`.trim()
+  }
   if (subText) {
     textWrap.appendChild(createNode('p', 'result-subtitle', subText))
   }
@@ -1598,10 +1805,19 @@ function renderResults() {
   top.appendChild(titleBlock)
 
   const actions = createNode('div', 'result-header-actions')
-  const rerunBtn = createNode('button', 'btn-outline', '重新审查')
-  rerunBtn.type = 'button'
-  rerunBtn.addEventListener('click', () => triggerReview())
-  actions.appendChild(rerunBtn)
+  if (res.imported) {
+    top.classList.add('is-local')
+    actions.appendChild(createNode('span', 'readonly-badge', '只读本地报告'))
+    const closeBtn = createNode('button', 'btn-outline', '返回新建审查')
+    closeBtn.type = 'button'
+    closeBtn.addEventListener('click', closeLocalReport)
+    actions.appendChild(closeBtn)
+  } else {
+    const rerunBtn = createNode('button', 'btn-outline', '重新审查')
+    rerunBtn.type = 'button'
+    rerunBtn.addEventListener('click', () => triggerReview())
+    actions.appendChild(rerunBtn)
+  }
   top.appendChild(actions)
   header.appendChild(top)
 
@@ -1632,22 +1848,30 @@ function renderResults() {
   summaryRow.appendChild(statsWrap)
 
   const prov = createNode('div', 'summary-provenance')
-  prov.appendChild(
-    createNode(
-      'span',
-      'mono-text',
-      `${res.baseRef} (${shortSha(report.source.base)}) → ${res.headRef} (${shortSha(report.source.head)})`
+  const src = report.source
+  const prHref = src.pr ? pullUrl(src.repo, src.pr) : null
+  if (prHref) {
+    prov.appendChild(makeExtLink(prHref, `${src.repo} #${src.pr}`, 'prov-link mono-text'))
+    prov.appendChild(createNode('span', 'prov-sep', '·'))
+    const refs = res.pr
+      ? `${res.pr.base.ref} (${shortSha(src.base)}) ← ${res.pr.head.ref} (${shortSha(src.head)})`
+      : `${shortSha(src.base)} ← ${shortSha(src.head)}`
+    prov.appendChild(createNode('span', 'mono-text', refs))
+    if (res.pr?.head.fork) {
+      prov.appendChild(createNode('span', 'pr-fork-tag', res.pr.head.repo ? `Fork ${res.pr.head.repo}` : 'Fork'))
+    }
+  } else if (res.imported) {
+    prov.appendChild(createNode('span', 'mono-text', `${src.repo} ${shortSha(src.base)} → ${shortSha(src.head)}`))
+  } else {
+    prov.appendChild(
+      createNode('span', 'mono-text', `${res.baseRef} (${shortSha(src.base)}) → ${res.headRef} (${shortSha(src.head)})`)
     )
-  )
+  }
   prov.appendChild(createNode('span', 'prov-sep', '·'))
   prov.appendChild(createNode('span', '', `${report.source.commits} 次提交`))
   prov.appendChild(createNode('span', 'prov-sep', '·'))
-  const modeText =
-    report.mode === 'codex'
-      ? `Codex CLI${report.model ? ` (${report.model})` : ''}`
-      : report.mode === 'automatic'
-        ? `API 模式${report.model ? ` (${report.model})` : ''}`
-        : report.mode
+  const MODE_NAMES = { codex: 'Codex CLI', automatic: 'API 模式', claude: 'Claude Code', bridge: '会话桥接' }
+  const modeText = `${MODE_NAMES[report.mode] ?? report.mode}${report.model ? ` (${report.model})` : ''}`
   prov.appendChild(createNode('span', '', modeText))
   summaryRow.appendChild(prov)
 
@@ -1671,16 +1895,16 @@ function renderResults() {
 
   // Findings or Clean Pass
   if (findings.length > 0) {
-    renderFindingsListSection(sec, findings)
+    renderFindingsListSection(sec, findings, report.source)
   } else if (report.status === 'no_findings') {
     const clean = createNode('div', 'clean-state')
     const cleanIcon = createNode('div', 'clean-state-icon')
     cleanIcon.appendChild(makeCheckIcon(18))
     clean.appendChild(cleanIcon)
     const cleanText = createNode('div')
-    cleanText.appendChild(createNode('p', 'clean-state-title', '本次增量改动未发现风险问题'))
+    cleanText.appendChild(createNode('p', 'clean-state-title', '本轮审查未发现问题'))
     cleanText.appendChild(
-      createNode('p', 'clean-state-desc', `已覆盖 ${reviewed.length} 个文件，重点：${report.focus || '默认重点'}。`)
+      createNode('p', 'clean-state-desc', `已覆盖 ${reviewed.length} 个文件，重点：${report.focus || '默认重点'}。这不代表代码没有问题或已获批准。`)
     )
     clean.appendChild(cleanText)
     sec.appendChild(clean)
@@ -1715,6 +1939,9 @@ function renderUI() {
   el.repoInput.disabled = state.reviewing
   el.settingsBtn.disabled = state.reviewing
   el.resetBaseBtn.disabled = state.reviewing
+  el.openReportBtn.disabled = state.reviewing
+  el.compareStage.hidden = Boolean(state.localReport)
+  el.workbench.hidden = Boolean(state.localReport)
 
   renderHeader()
   renderRepoStatus()
@@ -1754,7 +1981,7 @@ document.addEventListener('keydown', event => {
   if (el.settingsDialog.open) return
   if (event.key === '/' && !event.metaKey && !event.ctrlKey && !event.altKey) {
     const tag = document.activeElement?.tagName
-    if (tag !== 'INPUT' && tag !== 'TEXTAREA' && !el.repoInput.disabled) {
+    if (tag !== 'INPUT' && tag !== 'TEXTAREA' && !el.repoInput.disabled && !state.localReport) {
       event.preventDefault()
       el.repoInput.focus()
       el.repoInput.select()
@@ -1778,19 +2005,15 @@ el.repoInput.addEventListener('input', () => {
   state.repoInputRaw = val
   clearTimeout(repoDebounceTimer)
 
-  const candidate = normalizeRepoCandidate(val)
-  const loadedMismatch = Boolean(
-    state.repo && (!candidate || candidate.toLowerCase() !== state.repo.repo.toLowerCase())
-  )
-  const loadingMismatch = Boolean(
-    state.repoLoading && (!candidate || candidate.toLowerCase() !== state.repoLoadingTarget.toLowerCase())
-  )
+  const candidate = parseInput(val)
+  const loadedMismatch = Boolean(hasLoaded() && (!candidate || candidate.key !== loadedKey()))
+  const loadingMismatch = Boolean(state.repoLoading && (!candidate || candidate.key !== state.repoLoadingTarget))
 
   if (loadedMismatch || loadingMismatch) {
     abortPendingRepoLoad()
     resetRepoState()
     renderUI()
-  } else if (state.repoError && !state.repo) {
+  } else if (state.repoError && !hasLoaded()) {
     state.repoError = null
     renderRepoStatus()
   } else {
@@ -1808,7 +2031,7 @@ el.repoInput.addEventListener('paste', () => {
   clearTimeout(repoDebounceTimer)
   repoDebounceTimer = setTimeout(() => {
     const val = el.repoInput.value
-    if (normalizeRepoCandidate(val)) {
+    if (parseInput(val)) {
       loadRepository(val, false)
     }
   }, 40)
@@ -1990,6 +2213,16 @@ el.settingsForm.addEventListener('submit', event => {
   saveSettings()
 })
 
+el.openReportBtn.addEventListener('click', () => {
+  if (!state.reviewing) el.reportFile.click()
+})
+
+el.reportFile.addEventListener('change', () => {
+  const file = el.reportFile.files?.[0]
+  el.reportFile.value = ''
+  openReportFile(file)
+})
+
 el.form.addEventListener('submit', event => {
   event.preventDefault()
   triggerReview()
@@ -1998,8 +2231,8 @@ el.form.addEventListener('submit', event => {
 function syncRepoPlaceholder() {
   const narrow = window.matchMedia('(max-width: 680px)').matches
   el.repoInput.placeholder = narrow
-    ? 'GitHub 地址或 owner/repo'
-    : '输入 GitHub 仓库，如 owner/repo 或 https://github.com/owner/repo'
+    ? 'owner/repo 或 PR 链接'
+    : '输入 GitHub 仓库或 PR 链接，如 owner/repo 或 https://github.com/owner/repo/pull/123'
 }
 
 async function init() {

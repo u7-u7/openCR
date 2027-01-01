@@ -33,7 +33,7 @@ async function main() {
   const [command, ...args] = process.argv.slice(2)
   if (!command || command === '--help') return console.log(usage)
   check(['export', 'auto', 'codex', 'claude', 'import'].includes(command), usage)
-  const keys = command === 'import' ? ['task', 'result', 'format'] : ['repo', 'base', 'head', 'pr', 'focus', 'budget']
+  const keys = command === 'import' ? ['task', 'result', 'format'] : ['repo', 'base', 'head', 'pr', 'focus', 'budget', 'expect-base', 'expect-head']
   if (['auto', 'codex', 'claude'].includes(command)) keys.push('format', 'model')
   if (command === 'codex') keys.push('task')
   if (command === 'auto') keys.push('provider', 'base-url')
@@ -56,8 +56,16 @@ async function main() {
         Object.keys(values).every(k => ['task', 'model', 'format'].includes(k)), '--task 只能指定一次，且仅可搭配 --model 和 --format')
       task = replayTask(read(values.task, 16_000_000))
     } else {
+      // Pinned PR guard (used by the web UI): only for --pr, always as a pair of full SHAs.
+      const { 'expect-base': expectBase, 'expect-head': expectHead } = values
+      if (expectBase !== undefined || expectHead !== undefined) {
+        check(values.pr !== undefined && values.base === undefined && values.head === undefined &&
+          expectBase !== undefined && expectHead !== undefined && /^[0-9a-f]{40}$/i.test(expectBase) && /^[0-9a-f]{40}$/i.test(expectHead),
+          '--expect-base 与 --expect-head 只能成对用于 --pr，且必须是完整的 40 位 SHA')
+      }
       const client = process.env.OPENCR_GITHUB_CLIENT
-      const { source, files } = await github(target(values), client === 'gh' ? undefined : process.env.OPENCR_GITHUB_TOKEN, client)
+      const { source, files } = await github(target(values), client === 'gh' ? undefined : process.env.OPENCR_GITHUB_TOKEN, client,
+        expectBase === undefined ? undefined : { base: expectBase, head: expectHead! })
       task = prepare(source, files, values.focus, values.budget === undefined ? undefined : Number(values.budget))
     }
     if (command === 'export') {

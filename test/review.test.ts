@@ -143,6 +143,60 @@ test('replay rebuilds complete exports and links renamed lines at their original
   assert.ok(text.includes('https://github.com/user/demo/blob/' + source.head + '/a.ts#L9'))
 })
 
+test('pinned PR drift is rejected right after both SHAs are read, before compare is requested', async t => {
+  const moved = 'd'.repeat(40)
+  const seen: string[] = []
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    seen.push(url.replace('https://api.github.com/repos/user/demo', ''))
+    if (url.endsWith('/pulls/3')) return Response.json({ base: { sha: source.base }, head: { sha: moved }, changed_files: 1 })
+    return new Response('compare is down', { status: 500 })
+  })
+  const pin = { base: source.base.toUpperCase(), head: source.head }
+  await assert.rejects(github(target({ repo: source.repo, pr: '3' }), undefined, 'api', pin), /^Error: PR 在读取后已更新/)
+  assert.deepEqual(seen, ['/pulls/3'])
+  // Without a pin (or a matching pin) the fetch still proceeds to compare exactly as before.
+  seen.length = 0
+  await assert.rejects(github(target({ repo: source.repo, pr: '3' })), /GitHub 请求失败|HTTP|500/)
+  await assert.rejects(github(target({ repo: source.repo, pr: '3' }), undefined, 'api', { base: source.base, head: moved }), /HTTP|500|GitHub/)
+  assert.deepEqual(seen, ['/pulls/3', '/compare/' + source.base + '...' + moved, '/pulls/3', '/compare/' + source.base + '...' + moved])
+})
+
+test('CLI --expect-base/--expect-head exits with the stale message even when compare would fail, and never reaches a model', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opencr-stale-cli-'))
+  try {
+    const moved = 'd'.repeat(40)
+    const log = join(dir, 'calls.log')
+    const gh = join(dir, 'gh')
+    // Fake gh: root repo and PR metadata answer, every other endpoint (compare) fails like an outage.
+    writeFileSync(gh, `#!/bin/sh
+for last; do :; done
+echo "$last" >> "${log}"
+case "$last" in
+  repos/user/demo) echo '{"full_name":"user/demo","private":false,"visibility":"public"}' ;;
+  repos/user/demo/pulls/3) echo '{"base":{"sha":"${source.base}"},"head":{"sha":"${moved}"},"changed_files":1}' ;;
+  *) exit 1 ;;
+esac
+`)
+    chmodSync(gh, 0o755)
+    const run = (expectHead: string) => spawnSync(process.execPath, ['src/cli.ts', 'auto', '--repo', 'user/demo', '--pr', '3',
+      '--expect-base', source.base, '--expect-head', expectHead], {
+      env: { PATH: dir + ':' + process.env.PATH, HOME: dir, OPENCR_GITHUB_CLIENT: 'gh', OPENCR_BASE_URL: 'http://127.0.0.1:9/v1', OPENCR_MODEL: 'm' },
+      encoding: 'utf8'
+    })
+    const stale = run(source.head)
+    assert.equal(stale.status, 1)
+    assert.match(JSON.parse(stale.stderr).message, /^PR 在读取后已更新/)
+    assert.deepEqual(readFileSync(log, 'utf8').trim().split('\n'), ['repos/user/demo', 'repos/user/demo/pulls/3'])
+    // A matching pin proceeds to compare, which then fails as a plain GitHub read error instead.
+    const fresh = run(moved)
+    assert.equal(fresh.status, 1)
+    assert.doesNotMatch(JSON.parse(fresh.stderr).message, /已更新/)
+    assert.ok(readFileSync(log, 'utf8').includes('compare/'))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('CLI refuses a malformed API model name before any request leaves the machine', () => {
   const dir = mkdtempSync(join(tmpdir(), 'opencr-model-cli-'))
   try {
