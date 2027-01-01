@@ -1,6 +1,6 @@
 {
   "name": "opencr",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "只读 GitHub 代码审查 CLI 与本机 Web 界面",
   "license": "MIT",
   "author": "u7-u7",

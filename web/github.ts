@@ -146,6 +146,7 @@ export function validateBranchRef(raw: unknown, label = '分支名称'): string 
   if (!ref || ref.length > 255) throw new UserInputError(`${label}长度无效`)
   if (
     /[\x00-\x1f\x7f\s~^:?*\\[]/.test(ref) ||
+    /[\ud800-\udfff]/u.test(ref) ||
     ref.includes('..') ||
     ref.includes('@{') ||
     ref.includes('//') ||
@@ -207,8 +208,9 @@ export type GithubRequestOptions = {
 }
 
 // gh 只允许这几类固定的 api.github.com GET 路径，参数始终以数组传入，不经过 shell。
+// 已校验的分支最多 255 个 UTF-16 码元，每个码元最多编码为 3 个 UTF-8 字节。
 const GH_ENDPOINT =
-  /^repos\/([A-Za-z0-9._-]+\/[A-Za-z0-9._-]+)(?:\/(?:branches\?per_page=100&page=[1-9]\d{0,3}|commits\/[A-Za-z0-9._~%!'()*-]{1,400}|compare\/[0-9a-f]{40}\.\.\.[0-9a-f]{40}|pulls\/[1-9]\d{0,9}))?$/
+  /^repos\/([A-Za-z0-9._-]+\/[A-Za-z0-9._-]+)(?:\/(?:branches\?per_page=100&page=[1-9]\d{0,3}|commits\/(?:[A-Za-z0-9._~!'()*-]|%[0-9A-F]{2}){1,765}|compare\/[0-9a-f]{40}\.\.\.[0-9a-f]{40}|pulls\/[1-9]\d{0,9}))?$/
 
 type GhFailure = Error & { code?: string | number; killed?: boolean; httpStatus?: number }
 
