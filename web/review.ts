@@ -66,7 +66,7 @@ export type ReviewReport = {
 export type ReviewRunParams = {
   mode: ReviewMode
   repo: string
-  // PR 审查按 PR 身份执行（--pr），baseSha/headSha 为已读取元数据中的期望值，仅用于事后核对。
+  // PR 审查按 PR 身份执行（--pr），将 baseSha/headSha 传给 CLI 预检，并在返回后核对报告。
   pr?: number
   baseSha: string
   headSha: string

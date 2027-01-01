@@ -1,4 +1,5 @@
 import { MAX_REPORT_BYTES, findingUrl, parsePullUrl, pullUrl, validateReport } from '/pr.js'
+import { consumeReturnMarker, createHosting, mailState } from '/hosting.js'
 
 const SVG_NS = 'http://www.w3.org/2000/svg'
 const THEME_STORAGE_KEY = 'opencr-workbench-theme'
@@ -19,6 +20,8 @@ const SEVERITY_ORDER = {
 const state = {
   config: null,
   theme: 'dark',
+  view: 'review', // 'review' 手动审查 | 'hosting' 仓库托管；切换只显隐，不清空手动输入与结果
+  hostedReport: null, // 托管视图中打开的自动初审报告：{ report, exitCode, entry }
 
   repoInputRaw: '',
   repo: null, // { repo, defaultBranch, isPrivate, description, branches, pagination }
@@ -64,6 +67,8 @@ const el = {
   envCodexDetail: document.getElementById('env-codex-detail'),
   envAutoDetail: document.getElementById('env-auto-detail'),
   themeToggleBtn: document.getElementById('theme-toggle-btn'),
+  hostingBtn: document.getElementById('hosting-btn'),
+  hostingSection: document.getElementById('hosting-section'),
 
   compareStage: document.getElementById('compare-stage'),
   topologyCaption: document.getElementById('topology-caption'),
@@ -1154,6 +1159,9 @@ async function openReportFile(file) {
   // 进入独立只读查看态：新建表单被隐藏，已有的仓库/PR 输入与结果原样保留。
   state.severityFilter = 'all'
   state.findingQuery = ''
+  state.view = 'review'
+  state.hostedReport = null
+  hosting.close()
   state.localReport = outcome.ok
     ? { report: outcome.report, exitCode: outcome.report.status === 'incomplete' ? 2 : 0 }
     : { error: outcome.message }
@@ -1650,11 +1658,16 @@ function updateFindingsItems(listEl, findings, source) {
 function renderResults() {
   const sec = el.resultSection
   const local = state.localReport
-  const res = local
-    ? local.error
-      ? { kind: 'error', title: '无法打开报告', message: local.error, local: true }
-      : { kind: 'report', imported: true, exitCode: local.exitCode, report: local.report }
-    : state.reviewResult
+  const hosted = state.view === 'hosting' ? state.hostedReport : null
+  const res = state.view === 'hosting'
+    ? hosted
+      ? { kind: 'report', hosted, exitCode: hosted.exitCode, report: hosted.report }
+      : null
+    : local
+      ? local.error
+        ? { kind: 'error', title: '无法打开报告', message: local.error, local: true }
+        : { kind: 'report', imported: true, exitCode: local.exitCode, report: local.report }
+      : state.reviewResult
   clearElement(sec)
 
   el.workspaceRoot.dataset.hasResult = res ? 'true' : 'false'
@@ -1797,6 +1810,8 @@ function renderResults() {
   textWrap.appendChild(createNode('h2', 'result-title', titleText))
   if (res.imported) {
     subText = `${subText ? subText + ' ' : ''}仅在浏览器内核对格式与一致性，不能证明报告出自 openCR。`.trim()
+  } else if (res.hosted) {
+    subText = `${subText ? subText + ' ' : ''}由本机服务自动生成的初审，仅供参考，不代表 PR 已通过或获批准。`.trim()
   }
   if (subText) {
     textWrap.appendChild(createNode('p', 'result-subtitle', subText))
@@ -1812,6 +1827,13 @@ function renderResults() {
     closeBtn.type = 'button'
     closeBtn.addEventListener('click', closeLocalReport)
     actions.appendChild(closeBtn)
+  } else if (res.hosted) {
+    top.classList.add('is-local')
+    actions.appendChild(createNode('span', 'readonly-badge', '托管自动初审'))
+    const backBtn = createNode('button', 'btn-outline', '返回仓库托管')
+    backBtn.type = 'button'
+    backBtn.addEventListener('click', closeHostedReport)
+    actions.appendChild(backBtn)
   } else {
     const rerunBtn = createNode('button', 'btn-outline', '重新审查')
     rerunBtn.type = 'button'
@@ -1873,6 +1895,11 @@ function renderResults() {
   const MODE_NAMES = { codex: 'Codex CLI', automatic: 'API 模式', claude: 'Claude Code', bridge: '会话桥接' }
   const modeText = `${MODE_NAMES[report.mode] ?? report.mode}${report.model ? ` (${report.model})` : ''}`
   prov.appendChild(createNode('span', '', modeText))
+  if (res.hosted) {
+    const entry = res.hosted.entry
+    prov.appendChild(createNode('span', 'prov-sep', '·'))
+    prov.appendChild(createNode('span', '', `${new Date(entry.time).toLocaleString('zh-CN', { hour12: false })} 自动审查 · ${mailState(entry.mail).label}`))
+  }
   summaryRow.appendChild(prov)
 
   header.appendChild(summaryRow)
@@ -1940,8 +1967,11 @@ function renderUI() {
   el.settingsBtn.disabled = state.reviewing
   el.resetBaseBtn.disabled = state.reviewing
   el.openReportBtn.disabled = state.reviewing
-  el.compareStage.hidden = Boolean(state.localReport)
-  el.workbench.hidden = Boolean(state.localReport)
+  const hostingView = state.view === 'hosting'
+  el.compareStage.hidden = hostingView || Boolean(state.localReport)
+  el.workbench.hidden = hostingView || Boolean(state.localReport)
+  el.hostingSection.hidden = !hostingView || Boolean(state.hostedReport)
+  el.hostingBtn.setAttribute('aria-pressed', hostingView ? 'true' : 'false')
 
   renderHeader()
   renderRepoStatus()
@@ -1949,6 +1979,78 @@ function renderUI() {
   renderControls()
   renderResults()
 }
+
+// 仓库托管视图：与手动审查并列，切换只显隐，手动输入、分支选择与结果原样保留。
+// 部分环境会让 window.sessionStorage 的 getter 本身抛 SecurityError，只在此安全取一次；取不到时手动与托管仍可用。
+const sessionStore = (() => {
+  try {
+    return window.sessionStorage
+  } catch {
+    return null
+  }
+})()
+
+const hosting = createHosting({
+  root: el.hostingSection,
+  storage: sessionStore,
+  onBack: () => showReview(),
+  onOpenReport: opened => {
+    if (state.view !== 'hosting') return
+    state.hostedReport = opened
+    state.severityFilter = 'all'
+    state.findingQuery = ''
+    renderUI()
+    window.scrollTo(0, 0)
+  },
+  onManualPull: url => openManualPull(url)
+})
+
+function showHosting(options) {
+  state.view = 'hosting'
+  state.hostedReport = null
+  setEnvPopover(false)
+  hosting.open(options)
+  renderUI()
+  window.scrollTo(0, 0)
+}
+
+function showReview() {
+  state.view = 'review'
+  state.hostedReport = null
+  hosting.close()
+  renderUI()
+  window.scrollTo(0, 0)
+  el.hostingBtn.focus()
+}
+
+function closeHostedReport() {
+  const key = state.hostedReport?.entry.key
+  state.hostedReport = null
+  state.severityFilter = 'all'
+  state.findingQuery = ''
+  renderUI()
+  window.scrollTo(0, 0)
+  if (key) hosting.returnTo(key)
+}
+
+// 失败的托管审查可转手动复查：只把 PR 地址填入并读取元数据，不会自动开始审查。
+function openManualPull(url) {
+  state.view = 'review'
+  state.hostedReport = null
+  hosting.close()
+  if (state.reviewing) {
+    renderUI()
+    return
+  }
+  state.localReport = null
+  el.repoInput.value = url
+  state.repoInputRaw = url
+  renderUI()
+  window.scrollTo(0, 0)
+  loadRepository(url, true)
+}
+
+el.hostingBtn.addEventListener('click', () => (state.view === 'hosting' ? showReview() : showHosting()))
 
 // Environment popover toggle
 function setEnvPopover(open) {
@@ -1981,7 +2083,7 @@ document.addEventListener('keydown', event => {
   if (el.settingsDialog.open) return
   if (event.key === '/' && !event.metaKey && !event.ctrlKey && !event.altKey) {
     const tag = document.activeElement?.tagName
-    if (tag !== 'INPUT' && tag !== 'TEXTAREA' && !el.repoInput.disabled && !state.localReport) {
+    if (tag !== 'INPUT' && tag !== 'TEXTAREA' && !el.repoInput.disabled && !state.localReport && state.view === 'review') {
       event.preventDefault()
       el.repoInput.focus()
       el.repoInput.select()
@@ -2250,6 +2352,7 @@ async function init() {
     el.envStatusLabel.textContent = '配置读取失败'
   }
   renderUI()
+  if (consumeReturnMarker(sessionStore)) showHosting({ returned: true })
 }
 
 init()

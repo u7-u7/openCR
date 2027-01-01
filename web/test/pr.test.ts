@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { resolveBranchRef, validateBranchRef } from '../github.ts'
 import { createOpenCRWebServer } from '../app.ts'
 import { ReviewExecutionError, STALE_PR_MESSAGE, buildChildEnv, buildCliArgs, createCliRunner, detectCapabilities, type ReviewReport, type ReviewRunParams } from '../review.ts'
 import { blobUrl, findingUrl, parsePullUrl, pullUrl, validateReport } from '../public/pr.js'
@@ -200,6 +201,13 @@ test('PR review runs by PR identity, rejects stale or mismatched work and never 
     assert.equal(short.status, 'incomplete')
     assert.equal(short.exitCode, 2)
     assert.match(short.report.warnings.at(-1), /不一致/)
+
+    pull = { changed_files: 1 }
+    produced.source.expectedFiles = 2
+    produced.stats.files = 1
+    const drift = await (await post(body)).json()
+    assert.deepEqual([drift.status, drift.exitCode], ['incomplete', 2])
+    assert.match(drift.report.warnings.at(-1), /初次读取 1.*CLI 复查 2.*实际补丁 1/)
   } finally {
     await close()
   }
@@ -224,6 +232,7 @@ test('CLI arguments use --pr and keep model, env and gh switch isolated', () => 
 })
 
 test('gh client is an explicit server switch: fixed GET argv, public repos only, no browser control', async () => {
+  const branch = '中'.repeat(45)
   const argv: string[][] = []
   let root: Record<string, unknown> = { full_name: 'ByteDance/deer-flow', private: false, visibility: 'public', default_branch: 'main' }
   const ghRun = async (args: string[]) => {
@@ -231,6 +240,7 @@ test('gh client is an explicit server switch: fixed GET argv, public repos only,
     const endpoint = args.at(-1)!.replace(/^repos\/bytedance\//i, 'repos/ByteDance/')
     if (endpoint === 'repos/ByteDance/deer-flow') return JSON.stringify(root)
     if (endpoint.startsWith('repos/ByteDance/deer-flow/branches?')) return JSON.stringify([{ name: 'main', commit: { sha: BASE } }])
+    if (endpoint === 'repos/ByteDance/deer-flow/commits/' + encodeURIComponent(branch)) return JSON.stringify({ sha: HEAD })
     if (endpoint === 'repos/ByteDance/deer-flow/pulls/7565') return JSON.stringify(rawPull())
     throw new Error('unexpected endpoint ' + endpoint)
   }
@@ -255,6 +265,8 @@ test('gh client is an explicit server switch: fixed GET argv, public repos only,
     assert.equal(pr.head.fork, true)
     assert.equal((await post({ repo: 'bytedance/deer-flow', pr: 7565, baseSha: BASE, headSha: HEAD, mode: 'auto' })).status, 200)
 
+    assert.deepEqual(await resolveBranchRef('ByteDance/deer-flow', branch, { client: 'gh', ghRun }), { name: branch, sha: HEAD })
+    for (const bad of ['中'.repeat(256), 'bad\ud800', '\udc00']) assert.throws(() => validateBranchRef(bad))
     assert.ok(argv.length > 3)
     for (const args of argv) {
       assert.deepEqual(args.slice(0, 5), ['api', '--hostname', 'github.com', '--method', 'GET'])

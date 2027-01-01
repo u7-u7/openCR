@@ -1,3 +1,5 @@
+import { hosting } from './hosting.ts'
+import { prefix, callback, webhook } from './github-app.ts'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
@@ -58,7 +60,8 @@ const STATIC_FILES: Record<string, { file: string; contentType: string }> = {
   '/index.html': { file: 'index.html', contentType: 'text/html; charset=utf-8' },
   '/styles.css': { file: 'styles.css', contentType: 'text/css; charset=utf-8' },
   '/app.js': { file: 'app.js', contentType: 'text/javascript; charset=utf-8' },
-  '/pr.js': { file: 'pr.js', contentType: 'text/javascript; charset=utf-8' }
+  '/pr.js': { file: 'pr.js', contentType: 'text/javascript; charset=utf-8' },
+  '/hosting.js': { file: 'hosting.js', contentType: 'text/javascript; charset=utf-8' }
 }
 
 export type AppOptions = {
@@ -199,7 +202,7 @@ function checkPullReport(result: ReviewRunResult, pull: PullInfo): { exitCode: 0
     report = {
       ...report,
       status: 'incomplete',
-      warnings: [...report.warnings, `报告文件数（${stats.files}）与 GitHub PR 元数据（${pull.changedFiles}）不一致，覆盖可能不完整`]
+      warnings: [...report.warnings, `PR 文件数不一致（初次读取 ${pull.changedFiles}，CLI 复查 ${source.expectedFiles ?? '未提供'}，实际补丁 ${stats.files}），覆盖可能不完整`]
     }
   }
   return { exitCode: report.status === 'incomplete' ? 2 : 0, report }
@@ -256,10 +259,10 @@ export function createOpenCRWebServer(options: AppOptions = {}) {
     fetchFn: options.fetchFn,
     timeoutMs: options.githubTimeoutMs,
     client,
-    ghRun: client === 'gh' ? (options.ghRun ?? createGhRunner(env)) : undefined,
-    publicRepos: new Map<string, number>()
+    ghRun: client === 'gh' ? (options.ghRun ?? createGhRunner(env)) : undefined
   }
 
+  const managed = hosting(env, options.fetchFn ?? fetch)
   const server: Server = createServer(async (req, res) => {
     const address = server.address()
     const boundPort = typeof address === 'object' && address ? address.port : 0
@@ -280,7 +283,10 @@ export function createOpenCRWebServer(options: AppOptions = {}) {
     const method = (req.method ?? 'GET').toUpperCase()
     const isApi = url.pathname.startsWith('/api/')
 
-    if (isApi) {
+    // 仅签名 POST 与一次性 OAuth 顶层回调允许跨站，仍受回环 Host 限制。
+    const external = (method === 'POST' && req.url === webhook) ||
+      (method === 'GET' && req.url?.split('?')[0] === callback)
+    if (isApi && !external) {
       if (!isAllowedOrigin(req, boundPort, method !== 'GET' && method !== 'HEAD')) {
         sendJson(res, 403, { status: 'error', message: '同源校验未通过，拒绝跨站请求' })
         return
@@ -288,6 +294,13 @@ export function createOpenCRWebServer(options: AppOptions = {}) {
     }
 
     try {
+      if (url.pathname.startsWith(prefix)) {
+        setSecurityHeaders(res, true)
+        const origin = new URL('http://127.0.0.1:' + boundPort).origin
+        await managed.handle(req, res, url, origin, () => readJsonBody(req, maxBodyBytes),
+          (code, body) => sendJson(res, code, body))
+        return
+      }
       if (method === 'GET' && !isApi) {
         const asset = staticCache.get(url.pathname)
         if (!asset) {
@@ -544,9 +557,11 @@ export function createOpenCRWebServer(options: AppOptions = {}) {
   server.headersTimeout = 15_000
   server.keepAliveTimeout = 15_000
 
-  server.on('close', () => {
+  function killAll() {
+    managed.close()
     cliRunner.killAll()
-  })
-
-  return { server, killAll: cliRunner.killAll }
+  }
+  server.on('listening', managed.start)
+  server.on('close', killAll)
+  return { server, killAll }
 }

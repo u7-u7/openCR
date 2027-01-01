@@ -6,23 +6,28 @@ openCR 只读 GitHub API，不克隆或执行被审代码，不写评论。运�
 
 ## 从源码启动
 
-安装 Node.js 24 和 npm，在可信目录运行以下命令。
+使用 Node.js 24，在可信目录获取源码后即可启动本机网页，无需安装 npm 依赖。仓库托管默认关闭，需自行配置 [GitHub App 和本机服务](web/HOSTING.md)。
 
 ```sh
 git clone https://github.com/u7-u7/openCR.git
 cd openCR
-npm ci --ignore-scripts
-npm run build
-npm test
-node dist/cli.js --help
-npm run web
+node web/server.ts
 ```
 
 打开 <http://127.0.0.1:4173>，输入 `owner/name` 或 GitHub 仓库地址，确认 **基准分支 → 待审分支**，选择可用模式并点击「开始 CR」。基准默认是仓库的默认分支，可直接在页面上修改。审查引擎与模型在右上角「模型设置」里选择，偏好仅保存在当前浏览器。相同提交或无增量时不会调用模型。服务用 Ctrl+C 关闭，刷新页面会清空结果。
 
+如需构建 CLI 和运行测试，在源码目录执行以下命令。
+
+```sh
+npm ci --ignore-scripts
+npm run build
+npm test
+node dist/cli.js --help
+```
+
 - `npm run build` 检查 CLI、Web 服务和测试的类型及前端脚本语法，将 CLI 编译到 `dist/`。Web 直接运行仓库中的 TypeScript 和静态文件，无需打包前端。
 - 在源码目录也可直接用 `node src/cli.ts --help`、`npm run review -- --help` 或 `node web/server.ts`。用于 JSON 管道时请直接调用 Node 或用 `npm run --silent review -- …`。
-- 可选安装 CLI。构建后执行 `npm pack`，再用 `npm install -g ./opencr-0.1.0.tgz` 安装本地包，随后可在任意可信目录执行 `opencr --help`。该包只装 CLI。自部署网页请保留完整源码目录。
+- 可选安装 CLI。构建后执行 `npm pack`，再用 `npm install -g ./opencr-0.2.0.tgz` 安装本地包，随后可在任意可信目录执行 `opencr --help`。该包只装 CLI。自部署网页请保留完整源码目录。
 
 ## 连接模型
 
@@ -65,7 +70,7 @@ OPENCR_GITHUB_CLIENT=gh node src/cli.ts export --pr https://github.com/owner/nam
 node src/cli.ts codex --task runs/pr42.json --format json
 ```
 
-- CLI 的 `export`、`codex`、`auto`、`claude` 在线取数均可选 `gh`。默认 `api` 保持匿名或显式令牌方式。网页不受影响。只使用本机可信 PATH 中的 gh 和默认配置下的当前账号，固定向 github.com 发 GET，先核对仓库全名与公开状态，再沿用固定 SHA 的 compare。每次请求最多 120 秒、16 MB。不会切换账号、自动回退或向 gh 传递环境令牌和模型密钥。
+- CLI 的 `export`、`codex`、`auto`、`claude` 在线取数均可选 `gh`。默认 `api` 保持匿名或显式令牌方式。手动网页审查也默认使用 API，可用 `OPENCR_GITHUB_CLIENT=gh node web/server.ts` 显式切换。自动托管使用独立的 GitHub App，不受手动客户端设置影响。只使用本机可信 PATH 中的 gh 和默认配置下的当前账号，固定向 github.com 发 GET，先核对仓库全名与公开状态，再沿用固定 SHA 的 compare。每次请求最多 120 秒、16 MB。不会切换账号、自动回退或向 gh 传递环境令牌和模型密钥。
 - `codex --task` 不访问 GitHub，仍需可用的本机 Codex 和模型网络。只可另加 `--model`、`--format`。使用当前版本完整导出的 JSON（普通文件，最多 16 MB，保留字段顺序）。重新核对来源格式、预算、补丁行数、统计与任务 ID，拒绝缺补丁、有警告或被改动的任务。任务 ID 只能检查一致性，无法证明来源真实或 PR 仍是该版本。只复审可信来源的任务，模型结论可能变化。
 - 文本报告中每条问题附 GitHub 固定行链接。新增行指向 head，删除行指向共同祖先，重命名前的删除行使用旧路径。JSON 报告格式不变。
 
@@ -91,6 +96,8 @@ node --env-file=.env src/cli.ts auto --repo owner/name --pr 42 --format json
 | gemini | `https://generativelanguage.googleapis.com/v1beta` | `/models/模型短名:generateContent` |
 
 网页只转交服务端配置的地址、模型名和通用密钥，不转交 `OPENCR_PROVIDER`。非 chat 协议请将根地址与路径后缀拼成完整的 `OPENCR_BASE_URL`，例如 `https://api.anthropic.com/v1/messages`。Gemini 路径中的模型短名须与 `OPENCR_MODEL` 一致。CLI 也能从完整路径识别协议。API 请求不提供工具，要求返回纯 JSON，截断、拒答或工具调用会失败。首发未使用真实付费 API 验证各厂商模型。
+
+**仓库托管（可选）**　网页顶栏的「仓库托管」入口用于登录自己的 GitHub，选择由自部署服务持续托管的公开仓库：新 PR 自动生成初审报告，可选邮件提醒。未配置 GitHub App 时该页只显示启用步骤，手动 PR/分支审查、模型设置与本地报告不受影响。配置与部署见 [托管说明](web/HOSTING.md)。
 
 **部署边界**　适合单用户可信主机。默认仅监听回环，可用 `OPENCR_WEB_PORT` 改端口。远程主机可通过 `ssh -N -L 4173:127.0.0.1:4173 user@host` 转发后在本机打开相同地址。服务没有多用户身份认证，不要暴露到公网或共享给不可信用户。详见 [网页说明](web/README.md)。
 
