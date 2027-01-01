@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { github, target } from '../src/github.ts'
-import { prepare, report, type Finding } from '../src/engine.ts'
+import { github, replayTask, target } from '../src/github.ts'
+import { instruction, prepare, render, report, type Finding } from '../src/engine.ts'
 import { complete } from '../src/model.ts'
 
 const source = { repo: 'user/demo', base: 'a'.repeat(40), head: 'b'.repeat(40), mergeBase: 'c'.repeat(40), commits: 1 }
@@ -119,4 +119,21 @@ test('invalid destinations and protocol mismatches never receive the task', asyn
   }
   await assert.rejects(complete(task, 'https://example.org', 'demo', '', 'constructor'))
   assert.equal(fetch.mock.callCount(), 0)
+})
+
+test('replay rebuilds complete exports and links renamed lines at their original revisions', () => {
+  const renamed = { ...file, status: 'renamed', previous_filename: 'old/a #.ts' }
+  const original = prepare(source, [renamed])
+  assert.deepEqual(replayTask({ instruction, task: original }), original)
+  for (const invalid of [
+    { ...original, focus: 'other' }, { ...original, stats: { ...original.stats, files: 3 } },
+    prepare({ ...source, head: 'main' }, [file]), prepare({ ...source, pr: 1, expectedFiles: 2 }, [file]),
+    prepare(source, [{ ...file, filename: '../a' }]), prepare(source, [file], 'focus', 1),
+    prepare(source, [{ ...file, patch: '@@ -1 +1 @@\n-old' }])
+  ]) assert.throws(() => replayTask({ instruction, task: invalid }))
+  const finding: Finding = { file: file.filename, side: 'old', line: 2, severity: 'low', reason: 'r', impact: 'i', suggestion: 's' }
+  const output = report(original, { ...empty, taskId: original.taskId, findings: [finding, { ...finding, side: 'new', line: 9 }] }, 'bridge')
+  const text = render(output, original.files)
+  assert.ok(text.includes('https://github.com/user/demo/blob/' + source.mergeBase + '/old/a%20%23.ts#L2'))
+  assert.ok(text.includes('https://github.com/user/demo/blob/' + source.head + '/a.ts#L9'))
 })

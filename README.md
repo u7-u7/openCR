@@ -54,6 +54,21 @@ CLI 的 `--model` 优先于各自的 `OPENCR_CODEX_MODEL` 或 `OPENCR_CLAUDE_MOD
 - Claude Code 仅用官方端点。隔离 HOME，开启 bare、safe-mode、restricted、严格 MCP 配置，关闭工具、斜杠命令和会话保存，仅接受成功结束的单轮结果。该模式不复用 OAuth 登录，不继承 GitHub 或通用模型密钥。请避免在有强制管理插件或钩子的环境使用。自定义端点请走 API。
 - 本机 CLI 超时 180 秒，输出上限 2 MB。不同版本可能改变工具注册和事件格式。升级或切换模型后先用合成任务验证隔离，无法确认时使用 API 或手工桥接。
 
+### 公开 PR 首次取数与固定复审
+
+匿名访问 GitHub 遇到限流时，已安装并配置官方 GitHub CLI 的用户可为单条命令指定 `gh`。无需导出令牌或安装 npm 包。
+
+```sh
+mkdir -p runs
+OPENCR_GITHUB_CLIENT=gh node src/cli.ts export --pr https://github.com/owner/name/pull/42 > runs/pr42.json
+# 确认导出退出码为 0，核对 source、文件清单和补丁后再审
+node src/cli.ts codex --task runs/pr42.json --format json
+```
+
+- CLI 的 `export`、`codex`、`auto`、`claude` 在线取数均可选 `gh`。默认 `api` 保持匿名或显式令牌方式。网页不受影响。只使用本机可信 PATH 中的 gh 和默认配置下的当前账号，固定向 github.com 发 GET，先核对仓库全名与公开状态，再沿用固定 SHA 的 compare。每次请求最多 120 秒、16 MB。不会切换账号、自动回退或向 gh 传递环境令牌和模型密钥。
+- `codex --task` 不访问 GitHub，仍需可用的本机 Codex 和模型网络。只可另加 `--model`、`--format`。使用当前版本完整导出的 JSON（普通文件，最多 16 MB，保留字段顺序）。重新核对来源格式、预算、补丁行数、统计与任务 ID，拒绝缺补丁、有警告或被改动的任务。任务 ID 只能检查一致性，无法证明来源真实或 PR 仍是该版本。只复审可信来源的任务，模型结论可能变化。
+- 文本报告中每条问题附 GitHub 固定行链接。新增行指向 head，删除行指向共同祖先，重命名前的删除行使用旧路径。JSON 报告格式不变。
+
 ### API Key 与自部署
 
 从 [无密钥示例](.env.example) 复制配置，替换本机模型名和端点，按需在本机填入密钥。文件不会自动加载，已有进程环境变量优先。不要提交 `.env`，不要把密钥放进 URL、命令参数、截图或浏览器。

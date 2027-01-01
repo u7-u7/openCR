@@ -170,3 +170,40 @@ test('Claude Code receives only the review input and its dedicated key', t => {
     assert.deepEqual(readdirSync(dir), ['claude'])
   }
 })
+
+test('explicit gh export checks public identity before GETs and task replay rejects conflicts', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'opencr-gh-'))
+  t.after(() => rmSync(dir, { force: true, recursive: true }))
+  writeFileSync(join(dir, 'gh'), `#!/usr/bin/env node
+    const assert = require('node:assert/strict')
+    const args = process.argv.slice(2)
+    assert.deepEqual(args.slice(0, -1), ['api', '--hostname', 'github.com', '--method', 'GET'])
+    assert(!Object.values(process.env).includes('sensitive'))
+    console.error('sensitive')
+    const route = args.at(-1)
+    const responses = {
+      'repos/user/private': { full_name: 'user/private', private: true, visibility: 'private' },
+      'repos/user/demo': { full_name: 'user/demo', private: false, visibility: 'public' },
+      'repos/user/demo/pulls/3': { base: { sha: '${base}' }, head: { sha: '${head}' }, changed_files: 1 },
+      'repos/user/demo/compare/${base}...${head}': { base_commit: { sha: '${base}' }, merge_base_commit: { sha: '${base}' }, total_commits: 1, files: [${JSON.stringify(file)}] }
+    }
+    if (!responses[route]) process.exit(1)
+    console.log(JSON.stringify(responses[route]))
+  `, { mode: 0o700 })
+  const run = (...args: string[]) => spawnSync(process.execPath, ['src/cli.ts', ...args], {
+    encoding: 'utf8', env: { HOME: dir, PATH: dir + delimiter + process.env.PATH, OPENCR_GITHUB_CLIENT: 'gh',
+      OPENCR_API_KEY: 'sensitive', OPENCR_GITHUB_TOKEN: 'sensitive', GH_TOKEN: 'sensitive' }
+  })
+  const exported = run('export', '--repo', 'user/demo', '--pr', '3')
+  assert.equal(exported.status, 0)
+  assert.equal(JSON.parse(exported.stdout).task.source.head, head)
+  const denied = run('export', '--repo', 'user/private', '--pr', '3')
+  assert.equal(denied.status, 1)
+  assert.match(denied.stderr, /公开仓库/)
+  const failed = run('export', '--repo', 'user/missing', '--pr', '3')
+  assert.equal(failed.status, 1)
+  assert.doesNotMatch(exported.stderr + denied.stderr + failed.stderr, /sensitive/)
+  const conflict = run('codex', '--task', 'unused', '--budget', '1')
+  assert.equal(conflict.status, 1)
+  assert.match(conflict.stderr, /--task/)
+})
