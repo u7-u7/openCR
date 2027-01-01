@@ -265,7 +265,7 @@ test('gh client is an explicit server switch: fixed GET argv, public repos only,
     await close()
   }
 
-  // Private, internal and redirected/renamed repositories are refused (fresh server: public checks are cached briefly).
+  // Private, internal and redirected/renamed repositories are refused.
   for (const bad of [{ private: true, visibility: 'private' }, { full_name: 'someone/else' }, { visibility: 'internal' }]) {
     root = { full_name: 'ByteDance/deer-flow', private: false, visibility: 'public', ...bad }
     const other = await start({ env: { OPENCR_GITHUB_CLIENT: 'gh' }, ghRun, fetchFn: async () => { throw new Error('no fetch') } })
@@ -278,6 +278,58 @@ test('gh client is an explicit server switch: fixed GET argv, public repos only,
     }
   }
   assert.equal(detectCapabilities({ repoRoot: '.', env: { OPENCR_GITHUB_TOKEN: 't' }, probeCodexBinary: () => false }).github.tokenConfigured, true)
+})
+
+test('gh mode re-confirms a public repo on every read: public to private stops the same running service at once', async () => {
+  const calls: string[] = []
+  let visibility: Record<string, unknown> = { private: false, visibility: 'public' }
+  const ghRun = async (args: string[]) => {
+    const endpoint = args.at(-1)!
+    calls.push(endpoint)
+    if (endpoint === 'repos/ByteDance/deer-flow') return JSON.stringify({ full_name: 'ByteDance/deer-flow', default_branch: 'main', ...visibility })
+    if (endpoint.startsWith('repos/ByteDance/deer-flow/branches?')) return JSON.stringify([{ name: 'main', commit: { sha: BASE } }])
+    if (endpoint.startsWith('repos/ByteDance/deer-flow/commits/')) return JSON.stringify({ sha: HEAD })
+    if (endpoint === 'repos/ByteDance/deer-flow/pulls/7565') return JSON.stringify(rawPull())
+    throw new Error('unexpected endpoint ' + endpoint)
+  }
+  const { baseUrl, close } = await start({ env: { OPENCR_GITHUB_CLIENT: 'gh' }, ghRun, fetchFn: async () => { throw new Error('no fetch') } })
+  const get = (path: string) => fetch(baseUrl + path)
+  const pullPath = '/api/pr?url=' + encodeURIComponent('https://github.com/ByteDance/deer-flow/pull/7565')
+  const reads = ['/api/branches?repo=ByteDance/deer-flow&page=1', '/api/branch?repo=ByteDance/deer-flow&ref=main', pullPath, '/api/repo?repo=ByteDance/deer-flow']
+  try {
+    for (const path of reads) assert.equal((await get(path)).status, 200, path)
+    for (const flip of [{ private: true, visibility: 'private' }, { private: false, visibility: 'internal' }]) {
+      visibility = flip
+      calls.length = 0
+      for (const path of reads) {
+        const res = await get(path)
+        assert.equal(res.status, 403, path)
+        assert.doesNotMatch(JSON.stringify(await res.json()), /ghp_|private/i)
+      }
+      // Only root checks reach gh: no branch, commit or PR metadata is read once the repository is not public.
+      assert.ok(calls.length > 0 && calls.every(endpoint => endpoint === 'repos/ByteDance/deer-flow'), calls.join(','))
+    }
+    visibility = { private: false, visibility: 'public' }
+    for (const path of reads) assert.equal((await get(path)).status, 200, path)
+
+    // One /api/repo fetch shares a single root check with its first branch page: private means exactly one root read.
+    const root = 'repos/ByteDance/deer-flow'
+    visibility = { private: true, visibility: 'private' }
+    calls.length = 0
+    assert.equal((await get('/api/repo?repo=ByteDance/deer-flow')).status, 403)
+    assert.deepEqual(calls, [root])
+    visibility = { private: false, visibility: 'public' }
+    calls.length = 0
+    assert.equal((await get('/api/repo?repo=ByteDance/deer-flow')).status, 200)
+    assert.equal(calls.filter(endpoint => endpoint === root).length, 1, calls.join(','))
+    assert.ok(calls.some(endpoint => endpoint.startsWith(root + '/branches?')))
+    // Nothing is carried over: the next fetch reads the root again.
+    calls.length = 0
+    await get('/api/repo?repo=ByteDance/deer-flow')
+    assert.equal(calls.filter(endpoint => endpoint === root).length, 1)
+  } finally {
+    await close()
+  }
 })
 
 test('local reports: real shape is accepted, tampered or hostile shapes are rejected', () => {
@@ -315,9 +367,31 @@ test('local reports: real shape is accepted, tampered or hostile shapes are reje
     ['path traversal', r => (r.reviewed[0] = '../etc/passwd')],
     ['duplicate reviewed', r => (r.reviewed[1] = r.reviewed[0])],
     ['more reviewed than included', r => (r.stats.included = 4)],
-    ['model looks like a command', r => (r.model = 'a b;rm')]
+    ['model looks like a command', r => (r.model = 'a b;rm')],
+    ['complete report with patch files but zero patch bytes', r => (r.stats.patchBytes = 0)],
+    ['patch bytes without any patch file', r => Object.assign(r, { status: 'incomplete', warnings: ['x 缺少文本补丁'], reviewed: [], findings: [] }, { stats: { ...r.stats, included: 0 } })],
+    ['fewer patch bytes than patch files', r => (r.stats.patchBytes = 4)],
+    ['lone high surrogate in path', r => ((r.reviewed[0] = 'a\ud800.py'), (r.findings[0].file = 'a\ud800.py'))],
+    ['lone low surrogate in path', r => (r.reviewed[0] = 'x\udc00')]
   ]
   for (const [name, fn] of rejected) assert.equal(mutate(fn).ok, false, name)
+
+  // Engine parity: an empty compare or the 300-file boundary can never look complete, but an honest incomplete report stays viewable.
+  const files = (n: number) => Array.from({ length: n }, (_, i) => `src/f${i}.ts`)
+  const empty = { status: 'no_findings', warnings: [], reviewed: [], findings: [], stats: { files: 0, additions: 0, deletions: 0, included: 0, patchBytes: 0 }, source: { ...report().source, expectedFiles: 0 } }
+  assert.equal(validateReport(report(empty)).ok, false, 'complete report of zero files')
+  assert.ok(validateReport(report({ ...empty, status: 'incomplete', warnings: ['未取得任何文件，无法审查'] })).ok, 'honest empty report')
+  const boundary = { status: 'no_findings', warnings: [], reviewed: files(300), findings: [], stats: { files: 300, additions: 300, deletions: 0, included: 300, patchBytes: 9000 }, source: { ...report().source, expectedFiles: 300 } }
+  assert.equal(validateReport(report(boundary)).ok, false, 'complete report at the 300-file boundary')
+  assert.ok(validateReport(report({ ...boundary, status: 'incomplete', warnings: ['达到 GitHub compare 的 300 文件边界，可能遗漏文件'] })).ok, 'honest boundary report')
+  assert.ok(validateReport(report({ status: 'incomplete', warnings: ['big.bin 缺少文本补丁'], stats: { files: 6, additions: 126, deletions: 3, included: 5, patchBytes: 7618 }, source: { ...report().source, expectedFiles: 6 } })).ok)
+  assert.equal(validateReport(report({ status: 'incomplete', warnings: ['w'], stats: { files: 5, additions: 1, deletions: 0, included: 5, patchBytes: 0 } })).ok, false, 'incomplete with patch files but no patch bytes')
+
+  // Paths are validated before link encoding, so a lone surrogate can never reach encodeURIComponent.
+  assert.equal(blobUrl('a/b', HEAD, 'dir/\ud83d.ts', 1), null)
+  assert.equal(blobUrl('a/b', HEAD, 'dir/\ude00.ts', 1), null)
+  assert.equal(blobUrl('a/b', HEAD, 'dir/😀.ts', 2), `https://github.com/a/b/blob/${HEAD}/dir/%F0%9F%98%80.ts#L2`)
+  assert.ok(validateReport(report({ reviewed: ['😀.ts', 'b.py', 'c.py', 'd.py', 'e.py'], findings: [] , status: 'no_findings' })).ok)
 
   const proto = JSON.parse('{"__proto__": {"x": 1}, "status": "no_findings"}')
   assert.equal(validateReport(proto).ok, false)

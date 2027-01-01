@@ -6,6 +6,7 @@ import { check, instruction, prepare, render, report, type Task } from './engine
 import { codex, reviewModel } from './codex.ts'
 import { claude } from './claude.ts'
 import { complete } from './model.ts'
+import { pickModel } from './model-id.ts'
 
 const usage = `opencr export|auto|codex|claude (--repo owner/name --base ref --head ref | --repo owner/name --pr 42 | --pr URL) [--focus 重点] [--budget 字节]
 opencr codex --task task.json [--model 模型名] [--format text|json]
@@ -40,6 +41,9 @@ async function main() {
   const { values, tokens } = parseArgs({ args, options, tokens: true })
   const format = values.format ?? 'text'
   check(format === 'text' || format === 'json', '格式仅支持 text 或 json')
+  // 模型名（显式优先，否则环境默认）在任何网络请求或模型进程之前校验，拒绝密钥形状与非法名，且不回显。
+  const envModel = ({ auto: 'OPENCR_MODEL', codex: 'OPENCR_CODEX_MODEL', claude: 'OPENCR_CLAUDE_MODEL' } as Record<string, string>)[command]
+  const chosen = envModel && pickModel(values.model, process.env[envModel], command === 'auto' ? 'api' : 'codex')
   let task: Task
   let output: ReturnType<typeof report>
   if (command === 'import') {
@@ -60,9 +64,8 @@ async function main() {
           '--expect-base 与 --expect-head 只能成对用于 --pr，且必须是完整的 40 位 SHA')
       }
       const client = process.env.OPENCR_GITHUB_CLIENT
-      const { source, files } = await github(target(values), client === 'gh' ? undefined : process.env.OPENCR_GITHUB_TOKEN, client)
-      check(expectBase === undefined || (source.base === expectBase!.toLowerCase() && source.head === expectHead!.toLowerCase()),
-        'PR 在读取后已更新（提交或基准变化），请刷新 PR 信息后重试，未调用模型')
+      const { source, files } = await github(target(values), client === 'gh' ? undefined : process.env.OPENCR_GITHUB_TOKEN, client,
+        expectBase === undefined ? undefined : { base: expectBase, head: expectHead! })
       task = prepare(source, files, values.focus, values.budget === undefined ? undefined : Number(values.budget))
     }
     if (command === 'export') {
@@ -75,16 +78,15 @@ async function main() {
     }
     check(task.stats.included, '无可审查的补丁，请用 export 检查警告')
     if (command === 'codex') {
-      const model = values.model ?? process.env.OPENCR_CODEX_MODEL ?? reviewModel
+      const model = chosen || reviewModel
       output = report(task, codex(task, undefined, model), 'codex', model)
     } else if (command === 'claude') {
-      const model = values.model ?? process.env.OPENCR_CLAUDE_MODEL ?? 'sonnet'
-      check(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(model), 'Claude 模型名无效')
+      const model = chosen || 'sonnet'
       output = report(task, claude(task, model), 'claude', model)
     } else {
       const { OPENCR_BASE_URL: base, OPENCR_API_KEY: key } = process.env
       const url = values['base-url'] ?? base
-      const model = values.model ?? process.env.OPENCR_MODEL
+      const model = chosen
       const provider = values.provider ?? process.env.OPENCR_PROVIDER
       check(!key || !base || base === url, '切换端点时请同步更新 OPENCR_BASE_URL 和 OPENCR_API_KEY')
       check(url && model && model.trim(), '请配置 OPENCR_BASE_URL 和 OPENCR_MODEL，或使用 export')

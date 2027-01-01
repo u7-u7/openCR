@@ -31,6 +31,9 @@ const state = {
   repoAbort: null,
   loadingMoreBranches: false,
   lookupBusy: false,
+  lookupSeq: 0, // 精确查找的代次：任何用户改选/清空/切库都会让更早发出的查询失效
+  lookupRef: '',
+  lookupRole: '',
 
   baseBranch: '',
   headBranch: '',
@@ -612,7 +615,7 @@ function createBranchCombobox(config) {
         lookupExactBranch(trimmedQuery, name => {
           config.onSelect(name)
           close(false)
-        })
+        }, config.role)
       })
       actions.push(lookupBtn)
     }
@@ -644,7 +647,10 @@ function createBranchCombobox(config) {
 
   function open(resetQuery = false) {
     if (input.disabled || !state.repo) return
-    if (resetQuery) query = ''
+    if (resetQuery) {
+      query = ''
+      cancelLookupFor(config.role)
+    }
     isOpen = true
     dropdown.hidden = false
     input.setAttribute('aria-expanded', 'true')
@@ -660,10 +666,15 @@ function createBranchCombobox(config) {
     dropdown.hidden = true
     input.setAttribute('aria-expanded', 'false')
     input.removeAttribute('aria-activedescendant')
-    if (restoreSelected) syncInputToSelected()
+    if (restoreSelected) {
+      // 放弃下拉（Esc、Tab、点外部、收起）即放弃尚未返回的精确查找，迟到的结果不会改动选择。
+      cancelLookupFor(config.role)
+      syncInputToSelected()
+    }
   }
 
   function selectBranch(name) {
+    cancelLookup()
     config.onSelect(name)
     query = ''
     input.value = name
@@ -679,6 +690,7 @@ function createBranchCombobox(config) {
 
   input.addEventListener('input', () => {
     query = input.value
+    if (state.lookupBusy && state.lookupRole === config.role && query.trim() !== state.lookupRef) cancelLookup()
     if (!isOpen) open(false)
     else {
       activeIndex = 0
@@ -724,7 +736,7 @@ function createBranchCombobox(config) {
         lookupExactBranch(query.trim(), name => {
           config.onSelect(name)
           close(false)
-        })
+        }, config.role)
       }
     } else if (event.key === 'Escape' && isOpen) {
       event.preventDefault()
@@ -827,6 +839,7 @@ function applyBranchChange(nextBase, nextHead) {
   }
   state.baseBranch = nextBase
   state.headBranch = nextHead
+  cancelLookup()
   clearReviewResult()
   return true
 }
@@ -849,7 +862,7 @@ function resetRepoState() {
   state.baseBranch = ''
   state.headBranch = ''
   state.loadingMoreBranches = false
-  state.lookupBusy = false
+  cancelLookup()
   clearReviewResult()
   headCombobox.syncInputToSelected()
   baseCombobox.syncInputToSelected()
@@ -955,34 +968,71 @@ async function loadMoreBranches() {
   }
 }
 
-async function lookupExactBranch(refName, onFound) {
-  if (!state.repo || state.lookupBusy) return
-  const targetRepo = state.repo.repo
-  const reqSeq = state.repoRequestSeq
-  state.lookupBusy = true
+// 放弃尚未返回的精确查找：代次加一使迟到的响应不再生效，并立即释放“查询中”状态。
+function cancelLookup() {
+  if (!state.lookupBusy) return
+  state.lookupSeq += 1
+  state.lookupBusy = false
+  state.lookupRef = ''
+  state.lookupRole = ''
+  renderControls()
   headCombobox.refreshIfOpen()
   baseCombobox.refreshIfOpen()
+}
+
+function cancelLookupFor(role) {
+  if (state.lookupBusy && state.lookupRole === role) cancelLookup()
+}
+
+// 精确查找期间不允许开始审查（界面上选中的仍是旧分支），结果只在仍是最新一次查询时才生效：
+// 已有审查结果只会因用户真正切换到有效分支而清除，过时、取消或失败的查询从不触碰当前选择与结果。
+async function lookupExactBranch(refName, onFound, role) {
+  if (!state.repo || state.reviewing) return
+  if (state.lookupBusy && state.lookupRole === role && state.lookupRef === refName) return
+  if (/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(refName)) {
+    state.repoError = '分支名包含无效字符'
+    renderUI()
+    return
+  }
+  const targetRepo = state.repo.repo
+  const reqSeq = state.repoRequestSeq
+  const seq = ++state.lookupSeq
+  state.lookupBusy = true
+  state.lookupRef = refName
+  state.lookupRole = role ?? ''
+  renderControls()
+  headCombobox.refreshIfOpen()
+  baseCombobox.refreshIfOpen()
+  const current = () =>
+    seq === state.lookupSeq && reqSeq === state.repoRequestSeq && state.repo?.repo === targetRepo && !state.reviewing
 
   try {
     const item = await fetchJson(
       `/api/branch?repo=${encodeURIComponent(targetRepo)}&ref=${encodeURIComponent(refName)}`
     )
-    if (reqSeq !== state.repoRequestSeq || !state.repo || state.repo.repo !== targetRepo) return
+    if (!current()) return
+    if (item?.name !== refName || typeof item.sha !== 'string') throw new Error('服务端返回的分支与查询不一致，已丢弃')
 
     if (!state.repo.branches.some(b => b.name === item.name)) {
       state.repo.branches.push(item)
     }
+    // 先释放查询状态，再应用选择：applyBranchChange 只会在分支真正变化时清除已有结果。
+    state.lookupBusy = false
+    state.lookupRef = ''
+    state.lookupRole = ''
     onFound(item.name)
     state.repoError = null
     headCombobox.syncInputToSelected()
     baseCombobox.syncInputToSelected()
   } catch (error) {
-    if (reqSeq === state.repoRequestSeq) {
+    if (current()) {
       state.repoError = error instanceof Error ? error.message : '未找到该分支'
     }
   } finally {
-    if (reqSeq === state.repoRequestSeq) {
+    if (seq === state.lookupSeq && reqSeq === state.repoRequestSeq) {
       state.lookupBusy = false
+      state.lookupRef = ''
+      state.lookupRole = ''
       renderUI()
       headCombobox.refreshIfOpen()
       baseCombobox.refreshIfOpen()
@@ -991,7 +1041,7 @@ async function lookupExactBranch(refName, onFound) {
 }
 
 async function triggerReview() {
-  if (state.localReport || state.reviewing || state.repoLoading) return
+  if (state.localReport || state.reviewing || state.repoLoading || state.lookupBusy) return
   const pr = state.pr
   if (pr ? state.prStale : !state.repo || !state.baseBranch || !state.headBranch || getClientPreflightIssue()) return
   const mode = currentMode()
@@ -1426,7 +1476,7 @@ function renderControls() {
   const targetReady = state.pr
     ? !state.prStale
     : Boolean(state.repo) && Boolean(state.baseBranch) && Boolean(state.headBranch) && !getClientPreflightIssue()
-  const canSubmit = targetReady && !state.repoLoading && !state.reviewing && available
+  const canSubmit = targetReady && !state.repoLoading && !state.reviewing && !state.lookupBusy && available
 
   el.startReviewBtn.disabled = !canSubmit
   el.startReviewSpinner.hidden = !state.reviewing

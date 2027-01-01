@@ -202,13 +202,13 @@ export type GithubRequestOptions = {
   // 服务端显式开关 OPENCR_GITHUB_CLIENT=gh 时只读公开仓库走本机 gh，浏览器无法指定。
   client?: 'api' | 'gh'
   ghRun?: GhRunner
+  // 已弃用：公开性不再缓存，保留字段只为兼容旧调用，传入也会被忽略。
   publicRepos?: Map<string, number>
 }
 
 // gh 只允许这几类固定的 api.github.com GET 路径，参数始终以数组传入，不经过 shell。
 const GH_ENDPOINT =
   /^repos\/([A-Za-z0-9._-]+\/[A-Za-z0-9._-]+)(?:\/(?:branches\?per_page=100&page=[1-9]\d{0,3}|commits\/[A-Za-z0-9._~%!'()*-]{1,400}|compare\/[0-9a-f]{40}\.\.\.[0-9a-f]{40}|pulls\/[1-9]\d{0,9}))?$/
-const PUBLIC_REPO_TTL_MS = 60_000
 
 type GhFailure = Error & { code?: string | number; killed?: boolean; httpStatus?: number }
 
@@ -241,7 +241,9 @@ export function createGhRunner(env: NodeJS.ProcessEnv = process.env): GhRunner {
     })
 }
 
-async function ghGetJson<T>(apiPath: string, options: GithubRequestOptions): Promise<{ data: T; link: string | null }> {
+// `rootCheck` 只在本模块内部传递（不属于 options，调用方无法设置）：同一次 gh 获取里已发起的那次公开性根读取，
+// 供并行的首屏分支读取等待并共用；不缓存、不跨请求，每次新的获取都会重新读取。
+async function ghGetJson<T>(apiPath: string, options: GithubRequestOptions, rootCheck?: Promise<unknown>): Promise<{ data: T; link: string | null }> {
   const endpoint = apiPath.slice(1)
   const match = GH_ENDPOINT.exec(endpoint)
   if (!match) throw new UpstreamError('非法的 GitHub API 路径', 500)
@@ -249,14 +251,9 @@ async function ghGetJson<T>(apiPath: string, options: GithubRequestOptions): Pro
   const isRoot = endpoint === `repos/${repo}`
   const run = options.ghRun ?? createGhRunner()
 
-  if (!isRoot) {
-    const key = repo.toLowerCase()
-    const checked = options.publicRepos?.get(key)
-    if (checked === undefined || Date.now() - checked > PUBLIC_REPO_TTL_MS) {
-      await ghGetJson(`/repos/${repo}`, options)
-      options.publicRepos?.set(key, Date.now())
-    }
-  }
+  // 每次读取分支、提交、比较或 PR 前都独立确认仓库此刻仍是名称匹配的公开仓库，不跨请求信任旧结果：
+  // 仓库公开转私有后，同一服务里的下一次读取必须立即停止。
+  if (!isRoot) await (rootCheck ?? ghGetJson(`/repos/${repo}`, options))
 
   let out: string
   try {
@@ -294,7 +291,8 @@ async function ghGetJson<T>(apiPath: string, options: GithubRequestOptions): Pro
 
 async function githubGetJson<T>(
   apiPath: string,
-  options: GithubRequestOptions = {}
+  options: GithubRequestOptions = {},
+  rootCheck?: Promise<unknown>
 ): Promise<{ data: T; link: string | null }> {
   if (!apiPath.startsWith('/repos/')) {
     throw new UpstreamError('非法的 GitHub API 路径', 500)
@@ -303,7 +301,7 @@ async function githubGetJson<T>(
   if (fullUrl.origin !== GITHUB_API_ORIGIN) {
     throw new UpstreamError('GitHub API 域名校验失败', 500)
   }
-  if (options.client === 'gh') return ghGetJson<T>(apiPath, options)
+  if (options.client === 'gh') return ghGetJson<T>(apiPath, options, rootCheck)
 
   const fetchFn = options.fetchFn ?? fetch
   const timeoutMs = options.timeoutMs ?? 20_000
@@ -429,6 +427,15 @@ export async function fetchBranchPage(
   page: number,
   options: GithubRequestOptions = {}
 ): Promise<BranchPageResult> {
+  return branchPage(repo, page, options)
+}
+
+async function branchPage(
+  repo: string,
+  page: number,
+  options: GithubRequestOptions,
+  rootCheck?: Promise<unknown>
+): Promise<BranchPageResult> {
   const validRepo = parseRepoInput(repo)
   if (!Number.isSafeInteger(page) || page < 1 || page > 1000) {
     throw new UserInputError('分支页码无效')
@@ -438,7 +445,8 @@ export async function fetchBranchPage(
     {
       ...options,
       notFoundMessage: '未找到该仓库或无法读取分支列表'
-    }
+    },
+    rootCheck
   )
   const branches = parseBranchList(data)
   // gh api 不返回 Link 头：满 100 条时按下一页继续，空页即结束。
@@ -465,13 +473,12 @@ export async function fetchRepoWithBranches(
   const validRepo = parseRepoInput(rawRepo)
   const autoMaxPages = Math.max(1, Math.min(options.autoMaxPages ?? 5, 10))
 
-  const [repoRes, firstPage] = await Promise.all([
-    githubGetJson<RawRepo>(`/repos/${validRepo}`, {
-      ...options,
-      notFoundMessage: '未找到该仓库，请检查地址是否正确（私有仓库需在服务端配置只读 OPENCR_GITHUB_TOKEN）'
-    }),
-    fetchBranchPage(validRepo, 1, options)
-  ])
+  // gh 模式下根读取同时是公开性校验：首屏分支页等待并共用这一次，不再另读一次根（API 模式仍然并行）。
+  const rootRead = githubGetJson<RawRepo>(`/repos/${validRepo}`, {
+    ...options,
+    notFoundMessage: '未找到该仓库，请检查地址是否正确（私有仓库需在服务端配置只读 OPENCR_GITHUB_TOKEN）'
+  })
+  const [repoRes, firstPage] = await Promise.all([rootRead, branchPage(validRepo, 1, options, rootRead)])
 
   const defaultBranch = validateBranchRef(repoRes.data?.default_branch, '仓库默认分支')
   const canonicalRepo =

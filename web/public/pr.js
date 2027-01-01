@@ -5,6 +5,8 @@ export const MAX_REPORT_BYTES = 2_000_000
 const NAME = /^[A-Za-z0-9._-]+$/
 const SHA = /^[0-9a-f]{40}$/
 const HASH = /^[0-9a-f]{64}$/
+// 孤立代理项无法做 URL 编码（encodeURIComponent 会抛 URIError），引擎也同样拒绝。
+const LONE_SURROGATE = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/
 const UNSAFE_TEXT = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g
 const MODES = ['automatic', 'bridge', 'codex', 'claude']
 const SEVERITIES = ['high', 'medium', 'low']
@@ -51,6 +53,7 @@ export function validPath(path) {
     path.length > 0 &&
     path.length <= 500 &&
     path.replace(UNSAFE_TEXT, '') === path &&
+    !LONE_SURROGATE.test(path) &&
     !path.includes('\\') &&
     path.split('/').every(part => part && part !== '.' && part !== '..')
   )
@@ -116,6 +119,8 @@ export function validateReport(raw) {
     return fail('报告统计无效')
   }
   if (stats.included > stats.files || stats.patchBytes > 1_000_000) return fail('报告统计互相矛盾')
+  // 与 engine.prepare 一致：每个含补丁的文件至少占 1 字节，没有含补丁文件则字节数必为 0。
+  if ((stats.included === 0) !== (stats.patchBytes === 0) || stats.patchBytes < stats.included) return fail('报告补丁字节数与含补丁文件数矛盾')
   const focus = text(raw.focus, 500)
   if (focus === null) return fail('报告审查重点无效')
 
@@ -148,6 +153,8 @@ export function validateReport(raw) {
   if (!warnings.length && (stats.included !== stats.files || reviewed.length !== stats.included)) {
     return fail('报告声称完整，但已审查文件数与文件总数不符')
   }
+  // engine.prepare 对 0 文件与达到 300 文件边界的对比一定带警告，无警告的此类报告只能是伪造或被截断的。
+  if (!warnings.length && (stats.files === 0 || stats.files >= 300)) return fail('报告声称完整，但文件数为 0 或已达 300 文件边界')
   if (isPr && source.expectedFiles !== stats.files && !warnings.length) return fail('PR 文件总数与统计不符，却未标记为不完整')
 
   const report = {
