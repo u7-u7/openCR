@@ -2,6 +2,7 @@ import { spawn, spawnSync } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { reviewModel as codexDefaultModel } from '../src/codex.ts'
+import { looksLikeSecret, MAX_MODEL_ID_LENGTH, modelIdProblem } from '../src/model-id.ts'
 import { sanitizeDisplayText, UserInputError, validateSha } from './github.ts'
 
 export type ReviewMode = 'codex' | 'auto'
@@ -121,48 +122,30 @@ export function defaultProbeCodexBinary(env: NodeJS.ProcessEnv): boolean {
   }
 }
 
-export const MAX_MODEL_ID_LENGTH = 128
-
-// Mirrors the CLI: codex/claude accept short names only, API models may look like `vendor/name:tag`.
-const CODEX_MODEL_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/
-const API_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$/
-
-// Credentials must never travel as a model name, so refuse anything shaped like a token or key.
-export function looksLikeSecret(value: string): boolean {
-  return (
-    /^(?:sk|pk|rk)-[A-Za-z0-9_-]{8,}/i.test(value) ||
-    /^(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{8,}/.test(value) ||
-    /^github_pat_/i.test(value) ||
-    /^xox[a-z]-/i.test(value) ||
-    /^AIza[A-Za-z0-9_-]{20,}/.test(value) ||
-    /^AKIA[A-Z0-9]{12,}/.test(value) ||
-    /bearer/i.test(value) ||
-    (/^[A-Za-z0-9+_=-]{40,}$/.test(value) && !/[-._]/.test(value))
-  )
-}
+export { looksLikeSecret, MAX_MODEL_ID_LENGTH }
 
 export function validateModelId(raw: unknown, mode: ReviewMode): string | undefined {
   if (raw === undefined || raw === null || raw === '') return undefined
   if (typeof raw !== 'string') throw new UserInputError('模型 ID 必须为文本')
   const model = raw.trim()
   if (!model) return undefined
-  if (model.length > MAX_MODEL_ID_LENGTH) throw new UserInputError(`模型 ID 不能超过 ${MAX_MODEL_ID_LENGTH} 个字符`)
-  if (looksLikeSecret(model)) throw new UserInputError('模型 ID 看起来像密钥，请只填写模型名称')
-  const pattern = mode === 'codex' ? CODEX_MODEL_RE : API_MODEL_RE
-  if (!pattern.test(model) || model.includes('..') || model.includes('//')) {
-    throw new UserInputError(
-      mode === 'codex'
-        ? 'Codex 模型 ID 仅支持字母、数字、点、下划线和连字符'
-        : 'API 模型 ID 仅支持字母、数字及 . _ - : / @ + 字符'
-    )
-  }
+  const problem = modelIdProblem(model, mode === 'codex' ? 'codex' : 'api')
+  if (problem) throw new UserInputError(problem)
   return model
 }
 
-function displayDefaultModel(value: string | undefined): string | null {
-  const text = sanitizeDisplayText(value?.trim() ?? '', MAX_MODEL_ID_LENGTH)
-  return text && !looksLikeSecret(text) ? text : null
+// 服务端环境里的默认模型名必须通过与请求模型完全相同的校验；无效值（密钥形态、超长、格式错误）
+// 既不展示、也不传给 CLI 当 --model，更不会出现在报告里，对应模式直接标记为不可用。
+export function serverDefaultModel(value: string | undefined, mode: ReviewMode): { model?: string; invalid: boolean } {
+  if (!value?.trim()) return { invalid: false }
+  try {
+    return { model: validateModelId(value, mode), invalid: false }
+  } catch {
+    return { invalid: true }
+  }
 }
+
+const MODEL_ENV: Record<ReviewMode, string> = { codex: 'OPENCR_CODEX_MODEL', auto: 'OPENCR_MODEL' }
 
 export function detectCapabilities(config: RunnerConfig): ServerCapabilities {
   const env = config.env ?? process.env
@@ -170,24 +153,30 @@ export function detectCapabilities(config: RunnerConfig): ServerCapabilities {
   const hasCliCodex = cliSupportsCodex(config.repoRoot, cliPath)
   const hasCodexBin = (config.probeCodexBinary ?? defaultProbeCodexBinary)(env)
 
+  const codexModel = serverDefaultModel(env.OPENCR_CODEX_MODEL, 'codex')
+  const autoModel = serverDefaultModel(env.OPENCR_MODEL, 'auto')
+
   let codexDetail = '本机已就绪（复用服务端已登录的 Codex CLI）'
   if (!hasCliCodex) {
     codexDetail = '当前仓库 src/cli.ts 尚未合入 codex 子命令'
   } else if (!hasCodexBin) {
     codexDetail = '服务端 PATH 中未检测到可用的 codex CLI'
+  } else if (codexModel.invalid) {
+    codexDetail = '服务端 OPENCR_CODEX_MODEL 不是有效的模型名（格式错误、超长或疑似密钥），请修正后重启'
   }
 
   const hasAutoBase = Boolean(env.OPENCR_BASE_URL?.trim())
-  const hasAutoModel = Boolean(env.OPENCR_MODEL?.trim())
   const hasAutoKey = Boolean(env.OPENCR_API_KEY?.trim())
-  const autoAvailable = hasAutoBase && hasAutoModel
+  const autoAvailable = hasAutoBase && autoModel.model !== undefined
   const autoDetail = autoAvailable
     ? hasAutoKey
       ? '服务端已配置兼容模型端点、模型名与 API Key'
       : '服务端已配置兼容模型端点与模型名（未设 API Key，适用于本机端点）'
-    : '未配置服务端环境变量 OPENCR_BASE_URL 与 OPENCR_MODEL'
+    : autoModel.invalid
+      ? '服务端 OPENCR_MODEL 不是有效的模型名（格式错误、超长或疑似密钥），请修正后重启'
+      : '未配置服务端环境变量 OPENCR_BASE_URL 与 OPENCR_MODEL'
 
-  const codexAvailable = hasCliCodex && hasCodexBin
+  const codexAvailable = hasCliCodex && hasCodexBin && !codexModel.invalid
   const defaultMode: ReviewMode = codexAvailable ? 'codex' : autoAvailable ? 'auto' : 'codex'
 
   return {
@@ -196,13 +185,13 @@ export function detectCapabilities(config: RunnerConfig): ServerCapabilities {
         available: codexAvailable,
         label: 'Codex CLI',
         detail: codexDetail,
-        defaultModel: displayDefaultModel(env.OPENCR_CODEX_MODEL) ?? codexDefaultModel
+        defaultModel: codexModel.invalid ? null : (codexModel.model ?? codexDefaultModel)
       },
       auto: {
         available: autoAvailable,
         label: 'API 模式',
         detail: autoDetail,
-        defaultModel: displayDefaultModel(env.OPENCR_MODEL)
+        defaultModel: autoModel.model ?? null
       }
     },
     defaultMode,
@@ -247,9 +236,9 @@ export function buildChildEnv(mode: ReviewMode, sourceEnv: NodeJS.ProcessEnv): N
   const childEnv: NodeJS.ProcessEnv = {}
   const copyKeys = ['PATH', 'LANG', 'LC_ALL', 'TZ', 'TMPDIR', 'OPENCR_GITHUB_TOKEN']
   if (mode === 'codex') {
-    copyKeys.push('HOME', 'CODEX_HOME', 'OPENCR_CODEX_MODEL')
+    copyKeys.push('HOME', 'CODEX_HOME')
   } else {
-    copyKeys.push('OPENCR_BASE_URL', 'OPENCR_MODEL', 'OPENCR_API_KEY')
+    copyKeys.push('OPENCR_BASE_URL', 'OPENCR_API_KEY')
   }
   for (const key of copyKeys) {
     const val = sourceEnv[key]
@@ -257,6 +246,9 @@ export function buildChildEnv(mode: ReviewMode, sourceEnv: NodeJS.ProcessEnv): N
       childEnv[key] = val
     }
   }
+  // 默认模型只传递校验并去除首尾空白后的值；无效值绝不进入子进程环境。
+  const defaultModel = serverDefaultModel(sourceEnv[MODEL_ENV[mode]], mode).model
+  if (defaultModel !== undefined) childEnv[MODEL_ENV[mode]] = defaultModel
   return childEnv
 }
 
@@ -287,7 +279,18 @@ function sanitizeCliErrorMessage(stderrText: string): string {
   return fallback
 }
 
-function validateAndSanitizeReport(raw: unknown): ReviewReport {
+// 报告里的模型名原样来自 CLI：必须仍是合法模型名，不截断、不清洗，否则视为报告被破坏。
+function reportModel(raw: unknown, mode: ReviewMode): string {
+  try {
+    const model = validateModelId(raw, mode)
+    if (model !== undefined && model === raw) return model
+  } catch {
+    // 下面统一报错，不回显原值。
+  }
+  throw new ReviewExecutionError('CLI 报告中的模型名无效')
+}
+
+function validateAndSanitizeReport(raw: unknown, mode: ReviewMode): ReviewReport {
   if (!raw || typeof raw !== 'object') {
     throw new ReviewExecutionError('CLI 返回的审查报告格式异常')
   }
@@ -322,7 +325,7 @@ function validateAndSanitizeReport(raw: unknown): ReviewReport {
     status,
     taskId: sanitizeDisplayText(obj.taskId, 128),
     mode: sanitizeDisplayText(obj.mode, 40),
-    model: typeof obj.model === 'string' ? sanitizeDisplayText(obj.model, 120) : undefined,
+    model: obj.model === undefined ? undefined : reportModel(obj.model, mode),
     source: {
       repo: sanitizeDisplayText(source.repo, 200),
       base: sanitizeDisplayText(source.base, 64),
@@ -372,6 +375,13 @@ export function createCliRunner(config: RunnerConfig) {
   function runReview(params: ReviewRunParams): Promise<ReviewRunResult> {
     const args = buildCliArgs(cliPath, params)
     const childEnv = buildChildEnv(params.mode, env)
+    // 展示、执行与报告必须是同一个模型：显式模型优先，否则是已校验的服务端默认（Codex 另有内置默认）。
+    const defaults = serverDefaultModel(env[MODEL_ENV[params.mode]], params.mode)
+    const requested = validateModelId(params.model, params.mode)
+    if (requested === undefined && defaults.invalid) {
+      return Promise.reject(new ReviewExecutionError('服务端默认模型名无效，未启动审查，请修正服务端配置', 400))
+    }
+    const expectedModel = requested ?? defaults.model ?? (params.mode === 'codex' ? codexDefaultModel : undefined)
 
     return new Promise((resolvePromise, rejectPromise) => {
       let settled = false
@@ -454,7 +464,10 @@ export function createCliRunner(config: RunnerConfig) {
           try {
             const stdoutText = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(stdoutChunks))
             const parsed = JSON.parse(stdoutText)
-            const report = validateAndSanitizeReport(parsed)
+            const report = validateAndSanitizeReport(parsed, params.mode)
+            if (expectedModel !== undefined && report.model !== expectedModel) {
+              throw new ReviewExecutionError('CLI 报告中的模型与本次所选模型不一致，已丢弃')
+            }
             if (code === 2 && report.status !== 'incomplete') {
               report.status = 'incomplete'
             }
