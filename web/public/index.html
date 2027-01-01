@@ -112,7 +112,7 @@
       <section class="stage-hero" id="compare-stage" data-graph-state="idle" aria-labelledby="page-heading">
         <div class="hero-copy">
           <h1 id="page-heading" class="page-title">新建代码审查</h1>
-          <p class="page-lead" id="topology-caption">分析待审分支相对基准分支的新增改动，不克隆也不写入仓库。</p>
+          <p class="page-lead" id="topology-caption">粘贴仓库或 PR 地址，分析新增改动；不克隆也不写入仓库。</p>
         </div>
 
         <div class="hero-topology" aria-hidden="true">
@@ -165,7 +165,7 @@
       </section>
 
       <!-- Primary Workbench Surface -->
-      <section class="workbench" aria-label="选择仓库与分支发起审查">
+      <section class="workbench" id="workbench" aria-label="选择仓库与分支或粘贴 PR 发起审查">
         <form id="review-form" novalidate>
           <!-- Row 1: Repository Input Strip -->
           <div class="repo-strip">
@@ -181,7 +181,7 @@
                 name="repo"
                 type="text"
                 class="repo-input mono-text"
-                placeholder="输入 GitHub 仓库，如 owner/repo 或 https://github.com/owner/repo"
+                placeholder="输入 GitHub 仓库或 PR 链接，如 owner/repo 或 https://github.com/owner/repo/pull/123"
                 autocomplete="off"
                 autocapitalize="off"
                 spellcheck="false"
@@ -206,7 +206,7 @@
             </div>
 
             <div id="repo-status" class="repo-status" aria-live="polite">
-              <span class="status-hint-text">粘贴仓库地址自动读取分支</span>
+              <span class="status-hint-text">粘贴仓库或 PR 地址自动读取</span>
               <span class="repo-meta-sep" aria-hidden="true">·</span>
               <button type="button" id="sample-repo-btn" class="sample-repo-btn mono-text">
                 试试 u7-u7/next-chapter
@@ -215,7 +215,7 @@
           </div>
 
           <!-- Row 2: Branch Comparison Selectors -->
-          <div class="branch-stage">
+          <div class="branch-stage" id="branch-stage">
             <div class="branch-grid">
               <!-- Base Branch Selector -->
               <div class="branch-slot branch-slot-base">
@@ -351,6 +351,11 @@
             <div class="preflight-strip" id="preflight-banner" hidden aria-live="polite"></div>
           </div>
 
+          <!-- PR mode: trusted PR metadata replaces branch selection -->
+          <div class="pr-stage" id="pr-stage" hidden>
+            <div class="pr-card" id="pr-card" aria-live="polite"></div>
+          </div>
+
           <!-- Row 3: Active engine readout & Primary CTA -->
           <div class="control-bar">
             <div class="control-bar-left">
@@ -381,6 +386,9 @@
 
     <footer class="footer-bar">
       <span>openCR · 仅本机回环运行 · 只读分析补丁，不执行被审代码</span>
+      <span class="footer-sep" aria-hidden="true">·</span>
+      <button type="button" id="open-report-btn" class="footer-link-btn" title="在浏览器内查看已有 openCR JSON 报告：不上传、不保存、不调用模型">打开报告</button>
+      <input type="file" id="report-file" accept=".json,application/json" hidden tabindex="-1">
     </footer>
   </div>
 

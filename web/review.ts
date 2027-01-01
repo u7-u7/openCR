@@ -21,6 +21,7 @@ export type ServerCapabilities = {
   defaultMode: ReviewMode
   github: {
     tokenConfigured: boolean
+    client: 'api' | 'gh'
   }
 }
 
@@ -64,6 +65,8 @@ export type ReviewReport = {
 export type ReviewRunParams = {
   mode: ReviewMode
   repo: string
+  // PR 审查按 PR 身份执行（--pr），baseSha/headSha 为已读取元数据中的期望值，仅用于事后核对。
+  pr?: number
   baseSha: string
   headSha: string
   focus?: string
@@ -123,6 +126,9 @@ export function defaultProbeCodexBinary(env: NodeJS.ProcessEnv): boolean {
 
 export const MAX_MODEL_ID_LENGTH = 128
 
+// CLI 在取回 PR 后发现与所选 SHA 不一致时的固定提示前缀（此时尚未调用模型）。
+export const STALE_PR_MESSAGE = 'PR 在读取后已更新'
+
 // Mirrors the CLI: codex/claude accept short names only, API models may look like `vendor/name:tag`.
 const CODEX_MODEL_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/
 const API_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$/
@@ -162,6 +168,10 @@ export function validateModelId(raw: unknown, mode: ReviewMode): string | undefi
 function displayDefaultModel(value: string | undefined): string | null {
   const text = sanitizeDisplayText(value?.trim() ?? '', MAX_MODEL_ID_LENGTH)
   return text && !looksLikeSecret(text) ? text : null
+}
+
+export function githubClient(env: NodeJS.ProcessEnv): 'api' | 'gh' {
+  return env.OPENCR_GITHUB_CLIENT?.trim() === 'gh' ? 'gh' : 'api'
 }
 
 export function detectCapabilities(config: RunnerConfig): ServerCapabilities {
@@ -207,7 +217,8 @@ export function detectCapabilities(config: RunnerConfig): ServerCapabilities {
     },
     defaultMode,
     github: {
-      tokenConfigured: Boolean(env.OPENCR_GITHUB_TOKEN?.trim())
+      client: githubClient(env),
+      tokenConfigured: githubClient(env) === 'api' && Boolean(env.OPENCR_GITHUB_TOKEN?.trim())
     }
   }
 }
@@ -218,18 +229,15 @@ export function buildCliArgs(cliPath: string, params: ReviewRunParams): string[]
   }
   const baseSha = validateSha(params.baseSha, '基准提交 SHA 无效')
   const headSha = validateSha(params.headSha, '待审提交 SHA 无效')
-  const args = [
-    cliPath,
-    params.mode,
-    '--repo',
-    params.repo,
-    '--base',
-    baseSha,
-    '--head',
-    headSha,
-    '--format',
-    'json'
-  ]
+  if (params.pr !== undefined && !(Number.isSafeInteger(params.pr) && params.pr > 0)) {
+    throw new UserInputError('PR 编号无效')
+  }
+  // PR 模式把用户确认的两个 SHA 交给 CLI，由 CLI 在调用模型前核对。
+  const target =
+    params.pr === undefined
+      ? ['--base', baseSha, '--head', headSha]
+      : ['--pr', String(params.pr), '--expect-base', baseSha, '--expect-head', headSha]
+  const args = [cliPath, params.mode, '--repo', params.repo, ...target, '--format', 'json']
   const model = validateModelId(params.model, params.mode)
   if (model !== undefined) {
     args.push('--model', model)
@@ -245,7 +253,14 @@ export function buildCliArgs(cliPath: string, params: ReviewRunParams): string[]
 
 export function buildChildEnv(mode: ReviewMode, sourceEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const childEnv: NodeJS.ProcessEnv = {}
-  const copyKeys = ['PATH', 'LANG', 'LC_ALL', 'TZ', 'TMPDIR', 'OPENCR_GITHUB_TOKEN']
+  const copyKeys = ['PATH', 'LANG', 'LC_ALL', 'TZ', 'TMPDIR']
+  if (githubClient(sourceEnv) === 'gh') {
+    // gh 复用本机登录，只需 HOME；不传令牌，CLI 在该模式下也不会使用它。
+    childEnv.OPENCR_GITHUB_CLIENT = 'gh'
+    copyKeys.push('HOME')
+  } else {
+    copyKeys.push('OPENCR_GITHUB_TOKEN')
+  }
   if (mode === 'codex') {
     copyKeys.push('HOME', 'CODEX_HOME', 'OPENCR_CODEX_MODEL')
   } else {
@@ -468,7 +483,8 @@ export function createCliRunner(config: RunnerConfig) {
           return finishReject(new ReviewExecutionError('审查进程被异常中断，请重试', 502))
         }
         const stderrText = Buffer.concat(stderrChunks).toString('utf8')
-        return finishReject(new ReviewExecutionError(sanitizeCliErrorMessage(stderrText), 502))
+        const message = sanitizeCliErrorMessage(stderrText)
+        return finishReject(new ReviewExecutionError(message, message.startsWith(STALE_PR_MESSAGE) ? 409 : 502))
       })
     })
   }
